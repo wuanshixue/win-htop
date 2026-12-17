@@ -1,0 +1,61 @@
+{
+  "ffi_format": 1,
+  "functions": [
+    {
+      "name": "winConsoleSave",
+      "symbol": "win_console_save",
+      "params": [],
+      "returns": "i32"
+    },
+    {
+      "name": "winConsoleIsTty",
+      "symbol": "win_console_is_tty",
+      "params": [],
+      "returns": "i32"
+    },
+    {
+      "name": "winConsoleEnableVt",
+      "symbol": "win_console_enable_vt",
+      "params": [],
+      "returns": "i32"
+    },
+    {
+      "name": "winConsoleSetRaw",
+      "symbol": "win_console_set_raw",
+      "params": ["i32"],
+      "returns": "i32"
+    },
+    {
+      "name": "winConsoleStartInput",
+      "symbol": "win_console_start_input",
+      "params": [],
+      "returns": "i32"
+    },
+    {
+      "name": "winConsolePollByte",
+      "symbol": "win_console_poll_byte",
+      "params": [],
+      "returns": "i32"
+    },
+    {
+      "name": "winConsoleRestore",
+      "symbol": "win_console_restore",
+      "params": [],
+      "returns": "void"
+    },
+    {
+      "name": "winConsoleIsStandalone",
+      "symbol": "win_console_is_standalone",
+      "params": [],
+      "returns": "i32"
+    },
+    {
+      "name": "winConsoleRelaunchPwsh",
+      "symbol": "win_console_relaunch_pwsh",
+      "params": [],
+      "returns": "i32"
+    }
+  ],
+  "libraries": ["./libwin_console.a"],
+  "system_libraries": []
+}

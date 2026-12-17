@@ -1,0 +1,24 @@
+{
+  "name": "win-htop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Real-time Windows system performance monitor inspired by vercel-labs/tui Dashboard",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "node src/index.ts",
+    "check": "tui check src/index.ts",
+    "doctor": "tui doctor",
+    "build:native": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1",
+    "test": "node --test test/*.test.ts"
+  },
+  "dependencies": {
+    "tui": "0.5.2"
+  },
+  "devDependencies": {
+    "scriptc": "0.5.2",
+    "@types/node": "^24.10.0"
+  }
+}
