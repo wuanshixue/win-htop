@@ -54,6 +54,7 @@ node src/index.ts
 | `c` / `m` / `p` / `n` | Sort directly by CPU / Memory / PID / Name |
 | `/` | Filter processes by name or PID (`Enter` apply, `Esc` clear) |
 | `x` or `F9` | Terminate selected process (prompts `[y/N]` confirmation) |
+| `g` or click `GitHub ↗` pill | Open the GitHub repository (`github.com/wuanshixue/win-htop`) in default browser |
 | `Space` | Pause / resume live telemetry updates |
 | `q` or `Ctrl+C` | Quit cleanly |
 

@@ -483,3 +483,19 @@ export function killProcessByPid(
     }
   })
 }
+
+export const REPO_URL = "https://github.com/wuanshixue/win-htop"
+
+export function openRepoInBrowser(): boolean {
+  try {
+    const child = spawn("rundll32.exe", ["url.dll,FileProtocolHandler", REPO_URL], {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+    })
+    child.unref()
+    return true
+  } catch {
+    return false
+  }
+}

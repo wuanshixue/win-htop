@@ -56,6 +56,12 @@
       "returns": "i32"
     },
     {
+      "name": "winConsoleOpenRepo",
+      "symbol": "win_console_open_repo",
+      "params": [],
+      "returns": "i32"
+    },
+    {
       "name": "winMetricsStart",
       "symbol": "win_metrics_start",
       "params": ["i32", "i32"],

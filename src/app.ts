@@ -14,6 +14,7 @@ import {
   createInitialSnapshot,
   killProcessByPid,
   type NativeMetricsProvider,
+  openRepoInBrowser,
   startCollector,
 } from "./collector.ts"
 import {
@@ -60,6 +61,12 @@ interface TabHit {
   y: number
 }
 
+interface RepoHit {
+  x0: number
+  x1: number
+  y: number
+}
+
 export interface DashboardController {
   view: (frame: Frame) => void
   onKey: (key: Key) => boolean
@@ -74,6 +81,7 @@ export interface ControllerOptions {
   initialSnapshot?: MetricsSnapshot
   onQuit?: () => void
   onKillPid?: (pid: number, onDone: (ok: boolean, message: string) => void) => void
+  openRepoUrl?: () => boolean
 }
 
 export function createDashboardController(options: ControllerOptions = {}): DashboardController {
@@ -96,6 +104,7 @@ export function createDashboardController(options: ControllerOptions = {}): Dash
   let inks: Inks | null = null
   let lastSortedProcs: ProcEntry[] = []
   let tabHits: TabHit[] = []
+  let repoHit: RepoHit | null = null
   let seededLive = false
 
   // Seed initial baseline so charts render cleanly from frame 0
@@ -109,6 +118,16 @@ export function createDashboardController(options: ControllerOptions = {}): Dash
     toastText = message
     toastOk = ok
     toastUntil = Date.now() + durationMs
+  }
+
+  function triggerOpenRepo() {
+    const opener = options.openRepoUrl ?? openRepoInBrowser
+    const ok = opener()
+    showToast(
+      ok ? "Opened github.com/wuanshixue/win-htop" : "Failed to open github.com/wuanshixue/win-htop",
+      ok,
+      2500,
+    )
   }
 
   function refreshSortedProcs() {
@@ -162,14 +181,9 @@ export function createDashboardController(options: ControllerOptions = {}): Dash
   function renderHeader(frame: Frame, header: Rect, look: Inks) {
     const cols = frame.rect.columns
     tabHits = []
+    repoHit = null
 
-    // Row 0: Brand + Hostname + Clickable Nav Tabs + Live Status + Time + FPS
-    let x = text(frame, 2, header.y, "win-htop", look.bareWhite, header)
-    const hostTxt = ` / ${snap.hostname}`
-    const maxHost = Math.max(12, Math.min(28, Math.floor(cols * 0.3)))
-    x = text(frame, x, header.y, truncate(hostTxt, maxHost), look.bare, header)
-
-    // Right side of Row 0
+    // Right side of Row 0 first so left side knows exact available width
     const rateTxt = frame.time > 1000 && frame.fps > 0 ? `${Math.min(60, frame.fps)} fps` : ""
     const liveClock = paused
       ? formatTimeOnly(snap.local_time)
@@ -205,14 +219,38 @@ export function createDashboardController(options: ControllerOptions = {}): Dash
     text(frame, dotX, header.y, statusDot, statusDotInk, header)
     const tabsLimit = dotX - 2
 
+    // Left side of Row 0: Brand + clickable GitHub pill + Hostname + Nav Tabs
+    let x = text(frame, 2, header.y, "win-htop", look.bareWhite, header)
+    const ghLabel = cols >= 95 ? " GitHub ↗ " : " GH ↗ "
+    const ghW = widthOf(ghLabel)
+    const gx = x + 1
+    if (gx + ghW < tabsLimit) {
+      const ptr = frame.pointer
+      const ghHovered =
+        ptr !== null && ptr.y === header.y && ptr.x >= gx && ptr.x < gx + ghW
+      text(frame, gx, header.y, ghLabel, ghHovered ? look.tipBlue : look.tipPlain, header)
+      repoHit = { x0: gx, x1: gx + ghW, y: header.y }
+      x = gx + ghW
+    }
+
+    const hostTxt = ` / ${snap.hostname}`
+    const maxHost =
+      cols >= 110
+        ? Math.min(28, Math.floor(cols * 0.25))
+        : Math.max(0, Math.min(18, tabsLimit - x - 25))
+    if (maxHost >= 6) {
+      x = text(frame, x, header.y, truncate(hostTxt, maxHost), look.bare, header)
+    }
+
     // Nav tabs in middle of Row 0
     const fullTabs: readonly { id: TabId; label: string; short: string }[] = [
       { id: "overview", label: "Overview", short: "1:Ov" },
       { id: "processes", label: "Processes", short: "2:Proc" },
       { id: "cores", label: "Cores & GPU", short: "3:Core" },
     ]
-    const useShort = tabsLimit - (x + 3) < 36
-    let tx = x + 3
+    const tabGap = cols >= 95 ? 3 : 2
+    const useShort = tabsLimit - (x + tabGap) < 36
+    let tx = x + tabGap
     for (let i = 0; i < fullTabs.length; i++) {
       const t = fullTabs[i]
       if (!t) continue
@@ -297,8 +335,8 @@ export function createDashboardController(options: ControllerOptions = {}): Dash
     }
     const hint =
       footer.columns >= 100
-        ? "1-3 tabs · ↑↓ select · s/c/m/p/n sort · / filter · x kill · Space pause · q quit"
-        : "1-3 tabs · ↑↓ · s sort · / filter · x kill · Space pause · q quit"
+        ? "1-3 tabs · ↑↓ select · s/c/m/p/n sort · / filter · x kill · g GitHub · Space pause · q quit"
+        : "1-3 tabs · ↑↓ · s sort · / filter · x kill · g GH · Space · q quit"
     text(frame, 2, footer.y, truncate(hint, footer.columns - 4), look.bareFaint, footer)
   }
 
@@ -349,6 +387,11 @@ export function createDashboardController(options: ControllerOptions = {}): Dash
     if (key.name === "mouse" && key.mouse) {
       const m = key.mouse
       if (m.action === "press" && m.button === "left") {
+        // Click top-left GitHub repo pill
+        if (repoHit !== null && m.y === repoHit.y && m.x >= repoHit.x0 && m.x < repoHit.x1) {
+          triggerOpenRepo()
+          return true
+        }
         // Click header tab pills
         for (let i = 0; i < tabHits.length; i++) {
           const hit = tabHits[i]
@@ -477,6 +520,10 @@ export function createDashboardController(options: ControllerOptions = {}): Dash
         refreshSortedProcs()
         return true
       }
+      if (key.text === "g" || key.text === "G") {
+        triggerOpenRepo()
+        return true
+      }
       if (key.text === "c") {
         setSort("cpu")
         return true
@@ -569,6 +616,7 @@ export function createDashboardController(options: ControllerOptions = {}): Dash
 export interface StartAppHooks {
   input?: TerminalInput
   nativeMetrics?: NativeMetricsProvider
+  openRepoUrl?: () => boolean
   onBeforeStart?: () => void
   onAfterStart?: () => void
   onBeforeExit?: () => void
@@ -602,6 +650,7 @@ export function startWinHtop(hooks: StartAppHooks = {}) {
 
   const controller = createDashboardController({
     onQuit: () => shutdown(0),
+    openRepoUrl: hooks.openRepoUrl,
   })
 
   const collector = startCollector(

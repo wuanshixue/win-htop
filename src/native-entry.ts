@@ -11,6 +11,7 @@ declare function winConsolePollByte(): number
 declare function winConsoleRestore(): void
 declare function winConsoleIsStandalone(): number
 declare function winConsoleRelaunchPwsh(): number
+declare function winConsoleOpenRepo(): number
 
 declare function winMetricsStart(intervalMs: number, maxProcs: number): number
 declare function winMetricsStop(): void
@@ -173,6 +174,7 @@ const embeddedMetrics = createEmbeddedNativeMetrics()
 startWinHtop({
   input: nativeInput,
   nativeMetrics: embeddedMetrics,
+  openRepoUrl: () => winConsoleOpenRepo() !== 0,
   onBeforeStart: () => {
     winConsoleSave()
     winConsoleEnableVt()

@@ -365,3 +365,60 @@ test("Fallback status renders clear diagnostic hint in footer", () => {
   assert.match(screen, /Fallback/)
   assert.match(screen, /Fallback mode: win-metricsd\.exe not found/)
 })
+
+test("Top-left GitHub button renders cleanly at 160x45 and 80x24 and opens repo on click or g", () => {
+  const snap = sampleSnapshot(55)
+  let openCount = 0
+  const controller = createDashboardController({
+    initialSnapshot: snap,
+    openRepoUrl: () => {
+      openCount++
+      return true
+    },
+  })
+  controller.ingestSnapshot(snap, "live")
+
+  // Wide 160x45: full " GitHub ↗ " pill, tabs and clock remain visible
+  const wide = createTestApp({
+    columns: 160,
+    rows: 45,
+    colors: "truecolor",
+    view: controller.view,
+    keys: controller.onKey,
+  })
+  const wideRow0 = wide.screen()[0] ?? ""
+  assert.match(wideRow0, /win-htop\s+GitHub ↗/)
+  assert.match(wideRow0, /Overview/)
+  assert.match(wideRow0, /15:26:16/)
+
+  // Click inside the GitHub pill hitbox (x=12, y=0)
+  const clicked = controller.onKey({
+    name: "mouse",
+    text: "",
+    ctrl: false,
+    alt: false,
+    shift: false,
+    alone: false,
+    mouse: { x: 12, y: 0, button: "left", action: "press" },
+  })
+  assert.equal(clicked, true)
+  assert.equal(openCount, 1)
+
+  // Press 'g' shortcut -> opens repo and shows feedback toast
+  wide.press("g")
+  assert.equal(openCount, 2)
+  assert.match(wide.screen().join("\n"), /Opened github\.com\/wuanshixue\/win-htop/)
+
+  // Compact 80x24: compact " GH ↗ " pill does not crowd out tabs or clock
+  const compact = createTestApp({
+    columns: 80,
+    rows: 24,
+    colors: "truecolor",
+    view: controller.view,
+    keys: controller.onKey,
+  })
+  const compactRow0 = compact.screen()[0] ?? ""
+  assert.match(compactRow0, /win-htop\s+GH ↗/)
+  assert.match(compactRow0, /1:Ov/)
+  assert.match(compactRow0, /15:26:16/)
+})

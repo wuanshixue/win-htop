@@ -675,3 +675,24 @@ cleanup:
   HeapFree(heap, 0, bufs);
   return launched;
 }
+
+int win_console_open_repo(void) {
+  HMODULE hShell32 = GetModuleHandleA("shell32.dll");
+  if (hShell32 == NULL) {
+    hShell32 = LoadLibraryA("shell32.dll");
+  }
+  if (hShell32 == NULL) return 0;
+
+  pfn_shell_execute_ex_w fnExec =
+      (pfn_shell_execute_ex_w)(void *)GetProcAddress(hShell32, "ShellExecuteExW");
+  if (fnExec == NULL) return 0;
+
+  SHELLEXECUTEINFOW sei;
+  ZeroMemory(&sei, sizeof(sei));
+  sei.cbSize = (DWORD)sizeof(sei);
+  sei.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+  sei.lpVerb = L"open";
+  sei.lpFile = L"https://github.com/wuanshixue/win-htop";
+  sei.nShow = SW_SHOWNORMAL;
+  return fnExec(&sei) ? 1 : 0;
+}
