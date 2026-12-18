@@ -8,7 +8,7 @@ Real-time Windows system performance monitor built with [`vercel-labs/tui`](http
 - **All 12 live Windows telemetry metrics** (embedded directly in `dist\win-htop.exe` via zero-dependency Win32 C FFI — no external sidecar required):
   1. **CPU usage**: Overall % + per-logical-core % (`NtQuerySystemInformation`), model, P/E topology, live Turbo MHz.
   2. **GPU usage**: Core utilization % + GPU model name (`nvml.dll` for NVIDIA; DXGI + PDH fallback for AMD/Intel).
-  3. **CPU temperature**: 4-tier sensor chain (HWiNFO / CoreTemp / Afterburner / AIDA64 shared memory → LibreHardwareMonitor / OpenHardwareMonitor HTTP → PDH ACPI with static-stub detection → honest `N/A` + guidance, never faking a frozen BIOS dummy reading).
+  3. **CPU temperature**: 5-tier sensor chain (**Tier 0: direct Intel DTS / AMD Ryzen Tctl via official Microsoft-signed [PawnIO](https://pawnio.eu/)** — zero background apps required when PawnIO is installed → Tier 1: HWiNFO / CoreTemp / Afterburner / AIDA64 shared memory → Tier 2: LibreHardwareMonitor / OpenHardwareMonitor HTTP → Tier 3: PDH ACPI with static-stub detection → honest `N/A`, never faking a frozen BIOS dummy reading).
   4. **GPU temperature**: Live °C (+ power draw W and fan %) via NVML / vendor fallback.
   5. **VRAM usage**: Used / Total GiB & MiB.
   6. **RAM / Memory**: Used / Available / Total GiB, Commit Charge, Swap/Pagefile, Cache.
@@ -62,12 +62,18 @@ node src/index.ts
 
 Windows does not expose Intel/AMD CPU package digital thermal sensors (MSR `IA32_THERM_STATUS`) to standard user-mode APIs without a kernel sensor driver. Many desktop motherboards expose a hardcoded static ACPI thermal zone dummy value (e.g., `27.85°C` / `3010 dK`) that never changes under load.
 
-`win-htop` detects static ACPI stubs and displays `Temp N/A` instead of a misleading constant. For live per-second CPU package temperatures on desktop Windows, run any of the following in the background (with shared memory / web server enabled):
+`win-htop` detects static ACPI stubs and displays `Temp N/A` instead of a misleading constant. For live per-second CPU die temperatures on desktop Windows, `win-htop` supports:
 
-- **HWiNFO64** (Sensors-only mode with *Shared Memory Support* enabled)
-- **Core Temp**
-- **MSI Afterburner** or **AIDA64**
-- **LibreHardwareMonitor** / **OpenHardwareMonitor** (with Remote Web Server on port `8085`)
+- **Direct hardware sensor via [PawnIO](https://pawnio.eu/) (recommended, zero background apps)**: Install the official Microsoft-signed open-source PawnIO driver (`winget install namazso.PawnIO`). `win-htop` automatically detects `PawnIOLib.dll` and reads real Intel DTS (`IA32_PACKAGE_THERM_STATUS`) and AMD Family 17h–1Ah Tctl temperatures directly in `< 0.1 ms` with zero WinRing0 dependency.
+- **Background sensor apps** (no PawnIO required if already running with shared memory / web server enabled):
+  - **HWiNFO64** (Sensors-only mode with *Shared Memory Support* enabled)
+  - **Core Temp**
+  - **MSI Afterburner** or **AIDA64**
+  - **LibreHardwareMonitor** / **OpenHardwareMonitor** (with Remote Web Server on port `8085`)
+
+### Third-Party Notices
+
+- **`namazso/PawnIO.Modules` (`v0.2.12`)**: Signed `IntelMSR.bin` and `AMDFamily17.bin` modules embedded in `native/pawnio_modules.h` and `collector/pawnio_modules.go` are Copyright (C) 2025 namazso and licensed under **LGPL-2.1-or-later** ([release v0.2.12](https://github.com/namazso/PawnIO.Modules/releases/tag/0.2.12)).
 
 ## Rebuilding from Source
 

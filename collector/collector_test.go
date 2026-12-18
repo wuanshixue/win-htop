@@ -355,6 +355,25 @@ func TestReadMemorySwapFallbackBounds(t *testing.T) {
 	}
 }
 
+func TestPawnIODecoders(t *testing.T) {
+	// Real i5-14490F sample: 0x88460800 -> valid=1, delta=70, TjMax=100 => 30.0°C
+	if got, ok := decodeIntelDTS(0x88460800, 100); !ok || math.Abs(got-30.0) > 0.01 {
+		t.Fatalf("decodeIntelDTS(0x88460800, 100) = (%.2f, %v), want (30.0, true)", got, ok)
+	}
+	// Bit 31 cleared (invalid reading) -> must reject
+	if got, ok := decodeIntelDTS(0x08460800, 100); ok {
+		t.Fatalf("decodeIntelDTS invalid bit31 should fail, got %.2f", got)
+	}
+	// AMD SMN THM_TCON_CUR_TMP: 52.5°C = 420 * 0.125 -> (420 << 21)
+	if got, ok := decodeAMDTcon(uint32(420)<<21); !ok || math.Abs(got-52.5) > 0.01 {
+		t.Fatalf("decodeAMDTcon normal = (%.2f, %v), want (52.5, true)", got, ok)
+	}
+	// AMD SMN with bit 19 range select (-49°C offset): (792 * 0.125) - 49 = 50.0°C
+	if got, ok := decodeAMDTcon((uint32(792)<<21)|(1<<19)); !ok || math.Abs(got-50.0) > 0.01 {
+		t.Fatalf("decodeAMDTcon range-sel = (%.2f, %v), want (50.0, true)", got, ok)
+	}
+}
+
 func TestLockedJSONSchemaCompletenessAndSanitization(t *testing.T) {
 	// Deliberately inject NaN/Inf and nil slices to prove sanitizeSnapshot protects scriptc JSON.parse!
 	nan := math.NaN()

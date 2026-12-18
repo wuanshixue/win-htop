@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"math"
 	"net"
+	"os"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -15,8 +18,8 @@ import (
 )
 
 const (
-	fileMapRead = 0x0004
-	acpiStubNote = "ACPI static (run HWiNFO/LHM for live CPU temp)"
+	fileMapRead  = 0x0004
+	acpiStubNote = "ACPI static (install PawnIO or run HWiNFO/LHM for live CPU temp)"
 )
 
 type cpuTempResult struct {
@@ -549,24 +552,275 @@ func (f *acpiStubFilter) Evaluate(readings []pdhThermalReading) (cpuTempResult, 
 }
 
 // ============================================================
-// Combined 4-Tier CPU Temperature Orchestrator
+// Tier 0: Direct PawnIO Signed Driver (Intel DTS / AMD Tctl)
+// ============================================================
+
+var (
+	procCreateMutexW        = modKernel32.NewProc("CreateMutexW")
+	procOpenMutexW          = modKernel32.NewProc("OpenMutexW")
+	procWaitForSingleObject = modKernel32.NewProc("WaitForSingleObject")
+	procReleaseMutex        = modKernel32.NewProc("ReleaseMutex")
+)
+
+func decodeIntelDTS(msrVal uint64, tjmax int) (float64, bool) {
+	if ((msrVal >> 31) & 1) == 0 {
+		return 0, false
+	}
+	delta := int((msrVal >> 16) & 0x7F)
+	temp := float64(tjmax - delta)
+	if !isPlausibleTempC(temp) {
+		return 0, false
+	}
+	return temp, true
+}
+
+func decodeAMDTcon(reg uint32) (float64, bool) {
+	temp := float64((reg>>21)&0x7FF) * 0.125
+	if (reg & (1 << 19)) != 0 {
+		temp -= 49.0
+	}
+	if !isPlausibleTempC(temp) {
+		return 0, false
+	}
+	return temp, true
+}
+
+type pawnIOClient struct {
+	dll      *syscall.LazyDLL
+	hDev     uintptr
+	hMutex   uintptr
+	mode     int // 0=none, 1=intel-msr, 2=amd-fam17
+	tjmax    int
+	pOpen    *syscall.LazyProc
+	pLoad    *syscall.LazyProc
+	pExecute *syscall.LazyProc
+	pClose   *syscall.LazyProc
+}
+
+func newPawnIOClient(cpuModel string) *pawnIOClient {
+	if os.Getenv("WIN_HTOP_DISABLE_PAWNIO") == "1" {
+		return nil
+	}
+	candidates := []string{
+		filepath.Join(os.Getenv("ProgramFiles"), "PawnIO", "PawnIOLib.dll"),
+		`C:\Program Files\PawnIO\PawnIOLib.dll`,
+		"PawnIOLib.dll",
+	}
+	var dll *syscall.LazyDLL
+	for _, p := range candidates {
+		if p == "" {
+			continue
+		}
+		d := syscall.NewLazyDLL(p)
+		if err := d.Load(); err == nil {
+			dll = d
+			break
+		}
+	}
+	if dll == nil {
+		return nil
+	}
+	pc := &pawnIOClient{
+		dll:      dll,
+		pOpen:    dll.NewProc("pawnio_open"),
+		pLoad:    dll.NewProc("pawnio_load"),
+		pExecute: dll.NewProc("pawnio_execute"),
+		pClose:   dll.NewProc("pawnio_close"),
+	}
+	if pc.pOpen.Find() != nil || pc.pLoad.Find() != nil || pc.pExecute.Find() != nil || pc.pClose.Find() != nil {
+		return nil
+	}
+	isAMD := strings.Contains(strings.ToLower(cpuModel), "amd")
+	if isAMD {
+		if pc.tryAMD() || pc.tryIntel() {
+			return pc
+		}
+	} else {
+		if pc.tryIntel() || pc.tryAMD() {
+			return pc
+		}
+	}
+	return nil
+}
+
+func (p *pawnIOClient) execU64(h uintptr, fn string, in0 uint64) (uint64, bool) {
+	fnBytes := append([]byte(fn), 0)
+	inBuf := [1]uint64{in0}
+	var outBuf [1]uint64
+	var retSz uintptr
+	hr, _, _ := p.pExecute.Call(
+		h,
+		uintptr(unsafe.Pointer(&fnBytes[0])),
+		uintptr(unsafe.Pointer(&inBuf[0])),
+		1,
+		uintptr(unsafe.Pointer(&outBuf[0])),
+		1,
+		uintptr(unsafe.Pointer(&retSz)),
+	)
+	runtime.KeepAlive(fnBytes)
+	runtime.KeepAlive(inBuf)
+	if int32(hr) < 0 || retSz < 1 {
+		return 0, false
+	}
+	return outBuf[0], true
+}
+
+func (p *pawnIOClient) tryIntel() bool {
+	var h uintptr
+	hr, _, _ := p.pOpen.Call(uintptr(unsafe.Pointer(&h)))
+	if int32(hr) < 0 || h == 0 {
+		return false
+	}
+	hrL, _, _ := p.pLoad.Call(h, uintptr(unsafe.Pointer(&pawnIOIntelMSRBin[0])), uintptr(len(pawnIOIntelMSRBin)))
+	runtime.KeepAlive(pawnIOIntelMSRBin)
+	if int32(hrL) < 0 {
+		p.pClose.Call(h)
+		return false
+	}
+	tjmax := 100
+	if v, ok := p.execU64(h, "ioctl_read_msr", 0x1A2); ok {
+		tj := int((v >> 16) & 0xFF)
+		if tj >= 60 && tj <= 125 {
+			tjmax = tj
+		}
+	}
+	ok := false
+	if v, e := p.execU64(h, "ioctl_read_msr", 0x1B1); e {
+		_, ok = decodeIntelDTS(v, tjmax)
+	}
+	if !ok {
+		if v, e := p.execU64(h, "ioctl_read_msr", 0x19C); e {
+			_, ok = decodeIntelDTS(v, tjmax)
+		}
+	}
+	if !ok {
+		p.pClose.Call(h)
+		return false
+	}
+	p.hDev = h
+	p.mode = 1
+	p.tjmax = tjmax
+	return true
+}
+
+func (p *pawnIOClient) tryAMD() bool {
+	var h uintptr
+	hr, _, _ := p.pOpen.Call(uintptr(unsafe.Pointer(&h)))
+	if int32(hr) < 0 || h == 0 {
+		return false
+	}
+	hrL, _, _ := p.pLoad.Call(h, uintptr(unsafe.Pointer(&pawnIOAMDFam17Bin[0])), uintptr(len(pawnIOAMDFam17Bin)))
+	runtime.KeepAlive(pawnIOAMDFam17Bin)
+	if int32(hrL) < 0 {
+		p.pClose.Call(h)
+		return false
+	}
+	mName, _ := syscall.UTF16PtrFromString(`Global\Access_PCI`)
+	mtx, _, _ := procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(mName)))
+	if mtx == 0 {
+		mtx, _, _ = procOpenMutexW.Call(0x00100000, 0, uintptr(unsafe.Pointer(mName))) // SYNCHRONIZE
+	}
+	locked := false
+	if mtx != 0 {
+		if w, _, _ := procWaitForSingleObject.Call(mtx, 50); w == 0 {
+			locked = true
+		}
+	}
+	v, okExec := p.execU64(h, "ioctl_read_smn", 0x00059800)
+	if locked {
+		procReleaseMutex.Call(mtx)
+	}
+	_, okDec := decodeAMDTcon(uint32(v))
+	if !okExec || !okDec {
+		if mtx != 0 {
+			procCloseHandle.Call(mtx)
+		}
+		p.pClose.Call(h)
+		return false
+	}
+	p.hDev = h
+	p.hMutex = mtx
+	p.mode = 2
+	return true
+}
+
+func (p *pawnIOClient) Poll() (cpuTempResult, bool) {
+	if p == nil || p.hDev == 0 {
+		return cpuTempResult{}, false
+	}
+	if p.mode == 1 {
+		if v, ok := p.execU64(p.hDev, "ioctl_read_msr", 0x1B1); ok {
+			if t, valid := decodeIntelDTS(v, p.tjmax); valid {
+				return cpuTempResult{TempC: round1Ptr(t), Source: "pawnio-msr", Note: "Intel DTS (PawnIO)"}, true
+			}
+		}
+		if v, ok := p.execU64(p.hDev, "ioctl_read_msr", 0x19C); ok {
+			if t, valid := decodeIntelDTS(v, p.tjmax); valid {
+				return cpuTempResult{TempC: round1Ptr(t), Source: "pawnio-msr", Note: "Intel DTS (PawnIO)"}, true
+			}
+		}
+	} else if p.mode == 2 {
+		locked := false
+		if p.hMutex != 0 {
+			if w, _, _ := procWaitForSingleObject.Call(p.hMutex, 50); w == 0 {
+				locked = true
+			}
+		}
+		v, ok := p.execU64(p.hDev, "ioctl_read_smn", 0x00059800)
+		if locked {
+			procReleaseMutex.Call(p.hMutex)
+		}
+		if ok {
+			if t, valid := decodeAMDTcon(uint32(v)); valid {
+				return cpuTempResult{TempC: round1Ptr(t), Source: "pawnio-smu", Note: "AMD Tctl (PawnIO)"}, true
+			}
+		}
+	}
+	return cpuTempResult{}, false
+}
+
+func (p *pawnIOClient) Close() {
+	if p == nil {
+		return
+	}
+	if p.hDev != 0 && p.pClose != nil {
+		p.pClose.Call(p.hDev)
+		p.hDev = 0
+	}
+	if p.hMutex != 0 {
+		procCloseHandle.Call(p.hMutex)
+		p.hMutex = 0
+	}
+}
+
+// ============================================================
+// Combined 5-Tier CPU Temperature Orchestrator
 // ============================================================
 
 type cpuTempCollector struct {
-	acpiFilter     *acpiStubFilter
-	lastShmProbe   time.Time
-	shmActive      bool
-	lastLHMCheck   time.Time
-	cachedLHMCPU   *float64
-	cachedLHMGPU   *float64
-	lastACPIPoll   time.Time
-	cachedACPIRes  cpuTempResult
-	hasCachedACPI  bool
+	pawnIO        *pawnIOClient
+	acpiFilter    *acpiStubFilter
+	lastShmProbe  time.Time
+	shmActive     bool
+	lastLHMCheck  time.Time
+	cachedLHMCPU  *float64
+	cachedLHMGPU  *float64
+	lastACPIPoll  time.Time
+	cachedACPIRes cpuTempResult
+	hasCachedACPI bool
 }
 
-func newCPUTempCollector() *cpuTempCollector {
+func newCPUTempCollector(cpuModel string) *cpuTempCollector {
 	return &cpuTempCollector{
+		pawnIO:     newPawnIOClient(cpuModel),
 		acpiFilter: newACPIStubFilter(),
+	}
+}
+
+func (c *cpuTempCollector) Close() {
+	if c != nil && c.pawnIO != nil {
+		c.pawnIO.Close()
+		c.pawnIO = nil
 	}
 }
 
@@ -600,6 +854,11 @@ func fetchLocalLHMJSON(timeout time.Duration) ([]byte, bool) {
 }
 
 func (c *cpuTempCollector) Poll(pdh *pdhCollector, hasHWMonProc bool, now time.Time) (cpuTempResult, *float64) {
+	// Tier 0: Direct PawnIO signed driver (<0.1 ms, real Intel DTS / AMD Tctl die temp)
+	if res, ok := c.pawnIO.Poll(); ok {
+		return res, c.cachedLHMGPU
+	}
+
 	// Tier 1: Shared Memory (<0.05 ms, non-admin). When inactive, re-probe every 2s so hot ticks stay fast.
 	if c.shmActive || c.lastShmProbe.IsZero() || now.Sub(c.lastShmProbe) >= 2*time.Second {
 		c.lastShmProbe = now
@@ -654,7 +913,7 @@ func (c *cpuTempCollector) Poll(pdh *pdhCollector, hasHWMonProc bool, now time.T
 	return cpuTempResult{
 		TempC:  nil,
 		Source: "none",
-		Note:   "No CPU temp sensor exposed (run HWiNFO/LHM)",
+		Note:   "No CPU temp sensor exposed (install PawnIO or run HWiNFO/LHM)",
 	}, c.cachedLHMGPU
 }
 

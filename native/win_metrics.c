@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include "win_metrics.h"
+#include "pawnio_modules.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -326,6 +327,13 @@ typedef int (*PFN_ADL2_Main_Control_Destroy)(void *);
 typedef int (*PFN_ADL2_Adapter_NumberOfAdapters_Get)(void *, int *);
 typedef int (*PFN_ADL2_Adapter_Active_Get)(void *, int, int *);
 typedef int (*PFN_ADL2_OverdriveN_Temperature_Get)(void *, int, int, int *);
+
+/* PawnIOLib.dll dynamic API types */
+typedef HRESULT(WINAPI *PFN_pawnio_version)(ULONG *);
+typedef HRESULT(WINAPI *PFN_pawnio_open)(HANDLE *);
+typedef HRESULT(WINAPI *PFN_pawnio_load)(HANDLE, const UCHAR *, SIZE_T);
+typedef HRESULT(WINAPI *PFN_pawnio_execute)(HANDLE, PCSTR, const ULONG64 *, SIZE_T, ULONG64 *, SIZE_T, SIZE_T *);
+typedef HRESULT(WINAPI *PFN_pawnio_close)(HANDLE);
 
 /* Winsock2 minimal dynamic types for optional localhost LHM HTTP GET */
 typedef uintptr_t WM_SOCKET;
@@ -1214,6 +1222,28 @@ static void wm_parse_lhm_json(const char *json, size_t len, int *has_cpu, double
   }
 }
 
+/* --- Pure Intel DTS & AMD Tctl/Tdie Register Decoders (PawnIO Tier 0) --- */
+
+static int wm_decode_intel_dts(uint64_t msr_val, int tjmax, double *out_c) {
+  if (((msr_val >> 31) & 1ULL) == 0ULL) return 0; /* Bit 31: Reading Valid */
+  int delta = (int)((msr_val >> 16) & 0x7FULL);   /* Bits 22:16: Digital Readout below TjMax */
+  double temp = (double)(tjmax - delta);
+  if (!wm_plausible_temp(temp)) return 0;
+  *out_c = temp;
+  return 1;
+}
+
+static int wm_decode_amd_tcon(uint32_t reg, double *out_c) {
+  /* AMD Family 17h-1Ah SMN 0x00059800 (THM_TCON_CUR_TMP): bits 31:21 in 0.125 C steps; bit 19 = -49 C range */
+  double temp = (double)((reg >> 21) & 0x7FFu) * 0.125;
+  if ((reg & (1u << 19)) != 0u) {
+    temp -= 49.0;
+  }
+  if (!wm_plausible_temp(temp)) return 0;
+  *out_c = temp;
+  return 1;
+}
+
 /* Stateful ACPI static-stub filter */
 typedef struct {
   char name[128];
@@ -1296,7 +1326,7 @@ static int wm_acpi_filter_eval(wm_acpi_filter *f, const wm_acpi_reading *rd, int
     out->has_temp = 0;
     out->temp_c = 0.0;
     out->source = "acpi-stub";
-    out->note = "ACPI static (run HWiNFO/LHM for live CPU temp)";
+    out->note = "ACPI static (install PawnIO or run HWiNFO/LHM for live CPU temp)";
     return 1;
   }
   return 0;
@@ -1342,6 +1372,18 @@ typedef struct {
   HMODULE hNvml;
   HMODULE hAdl;
   HMODULE hWs2;
+  HMODULE hPawnIO;
+
+  /* PawnIO Tier 0 CPU die temperature */
+  HANDLE hPawnDev;
+  HANDLE hPciMutex;
+  int pawnio_mode;  /* 0=none, 1=intel-msr, 2=amd-fam17 */
+  int pawnio_tjmax;
+  PFN_pawnio_version pPawnVersion;
+  PFN_pawnio_open pPawnOpen;
+  PFN_pawnio_load pPawnLoad;
+  PFN_pawnio_execute pPawnExec;
+  PFN_pawnio_close pPawnClose;
 
   /* Resolved APIs */
   PFN_NtQuerySystemInformation pNtQuerySystemInformation;
@@ -1720,6 +1762,148 @@ static void wm_ctx_init_adl(wm_ctx *c) {
   c->adl_adapter = chosen;
   c->pAdlDestroy = pDs;
   c->pAdlTemp = pTmp;
+}
+
+static int wm_pawnio_exec_u64(wm_ctx *c, HANDLE hdev, const char *fn, uint64_t in0, uint64_t *out0) {
+  if (!c->pPawnExec || !hdev) return 0;
+  ULONG64 inp[1] = {(ULONG64)in0};
+  ULONG64 outp[1] = {0};
+  SIZE_T retsz = 0;
+  HRESULT hr = c->pPawnExec(hdev, fn, inp, 1, outp, 1, &retsz);
+  if (FAILED(hr) || retsz < 1) return 0;
+  *out0 = (uint64_t)outp[0];
+  return 1;
+}
+
+static int wm_pawnio_try_intel(wm_ctx *c) {
+  HANDLE h = NULL;
+  if (FAILED(c->pPawnOpen(&h)) || !h) return 0;
+  if (FAILED(c->pPawnLoad(h, WM_PAWNIO_INTEL_MSR_BIN, sizeof(WM_PAWNIO_INTEL_MSR_BIN)))) {
+    c->pPawnClose(h);
+    return 0;
+  }
+  int tjmax = 100;
+  uint64_t v_target = 0;
+  if (wm_pawnio_exec_u64(c, h, "ioctl_read_msr", 0x1A2ULL, &v_target)) {
+    int tj = (int)((v_target >> 16) & 0xFFULL);
+    if (tj >= 60 && tj <= 125) tjmax = tj;
+  }
+  uint64_t v_test = 0;
+  double t_test = 0.0;
+  int ok = (wm_pawnio_exec_u64(c, h, "ioctl_read_msr", 0x1B1ULL, &v_test) && wm_decode_intel_dts(v_test, tjmax, &t_test)) ||
+           (wm_pawnio_exec_u64(c, h, "ioctl_read_msr", 0x19CULL, &v_test) && wm_decode_intel_dts(v_test, tjmax, &t_test));
+  if (!ok) {
+    c->pPawnClose(h);
+    return 0;
+  }
+  c->hPawnDev = h;
+  c->pawnio_mode = 1;
+  c->pawnio_tjmax = tjmax;
+  return 1;
+}
+
+static int wm_pawnio_try_amd(wm_ctx *c) {
+  HANDLE h = NULL;
+  if (FAILED(c->pPawnOpen(&h)) || !h) return 0;
+  if (FAILED(c->pPawnLoad(h, WM_PAWNIO_AMD_FAM17_BIN, sizeof(WM_PAWNIO_AMD_FAM17_BIN)))) {
+    c->pPawnClose(h);
+    return 0;
+  }
+  HANDLE mtx = CreateMutexW(NULL, FALSE, L"Global\\Access_PCI");
+  if (!mtx) mtx = OpenMutexW(SYNCHRONIZE, FALSE, L"Global\\Access_PCI");
+  int locked = (mtx && WaitForSingleObject(mtx, 50u) == WAIT_OBJECT_0);
+  uint64_t v_smn = 0;
+  int exec_ok = wm_pawnio_exec_u64(c, h, "ioctl_read_smn", 0x00059800ULL, &v_smn);
+  if (locked) ReleaseMutex(mtx);
+
+  double t_test = 0.0;
+  if (!exec_ok || !wm_decode_amd_tcon((uint32_t)v_smn, &t_test)) {
+    if (mtx) CloseHandle(mtx);
+    c->pPawnClose(h);
+    return 0;
+  }
+  c->hPawnDev = h;
+  c->hPciMutex = mtx;
+  c->pawnio_mode = 2;
+  return 1;
+}
+
+static void wm_ctx_init_pawnio(wm_ctx *c) {
+  char dis[16];
+  if (GetEnvironmentVariableA("WIN_HTOP_DISABLE_PAWNIO", dis, sizeof(dis)) > 0 && dis[0] == '1') {
+    return;
+  }
+  char pf[MAX_PATH];
+  char pf_path[MAX_PATH + 64];
+  pf_path[0] = '\0';
+  if (GetEnvironmentVariableA("ProgramFiles", pf, sizeof(pf)) > 0) {
+    snprintf(pf_path, sizeof(pf_path), "%s\\PawnIO\\PawnIOLib.dll", pf);
+  }
+  const char *paths[3] = {
+    pf_path[0] ? pf_path : NULL,
+    "C:\\Program Files\\PawnIO\\PawnIOLib.dll",
+    "PawnIOLib.dll"
+  };
+  HMODULE h = NULL;
+  for (int i = 0; i < 3; i++) {
+    if (!paths[i]) continue;
+    h = LoadLibraryA(paths[i]);
+    if (h) break;
+  }
+  if (!h) return;
+
+  c->pPawnVersion = (PFN_pawnio_version)(void *)GetProcAddress(h, "pawnio_version");
+  c->pPawnOpen = (PFN_pawnio_open)(void *)GetProcAddress(h, "pawnio_open");
+  c->pPawnLoad = (PFN_pawnio_load)(void *)GetProcAddress(h, "pawnio_load");
+  c->pPawnExec = (PFN_pawnio_execute)(void *)GetProcAddress(h, "pawnio_execute");
+  c->pPawnClose = (PFN_pawnio_close)(void *)GetProcAddress(h, "pawnio_close");
+  if (!c->pPawnOpen || !c->pPawnLoad || !c->pPawnExec || !c->pPawnClose) {
+    FreeLibrary(h);
+    return;
+  }
+
+  int is_amd = wm_strcasestr_ascii(c->cpu_model, "AMD");
+  int ok = is_amd ? (wm_pawnio_try_amd(c) || wm_pawnio_try_intel(c))
+                  : (wm_pawnio_try_intel(c) || wm_pawnio_try_amd(c));
+  if (!ok) {
+    c->pPawnVersion = NULL;
+    c->pPawnOpen = NULL;
+    c->pPawnLoad = NULL;
+    c->pPawnExec = NULL;
+    c->pPawnClose = NULL;
+    FreeLibrary(h);
+    return;
+  }
+  c->hPawnIO = h;
+}
+
+static int wm_poll_pawnio_temp(wm_ctx *c, wm_temp_res *out) {
+  if (c->pawnio_mode == 1 && c->hPawnDev) {
+    uint64_t val = 0;
+    double temp = 0.0;
+    if ((wm_pawnio_exec_u64(c, c->hPawnDev, "ioctl_read_msr", 0x1B1ULL, &val) && wm_decode_intel_dts(val, c->pawnio_tjmax, &temp)) ||
+        (wm_pawnio_exec_u64(c, c->hPawnDev, "ioctl_read_msr", 0x19CULL, &val) && wm_decode_intel_dts(val, c->pawnio_tjmax, &temp))) {
+      out->has_temp = 1;
+      out->temp_c = temp;
+      out->source = "pawnio-msr";
+      out->note = "Intel DTS (PawnIO)";
+      return 1;
+    }
+  } else if (c->pawnio_mode == 2 && c->hPawnDev) {
+    int locked = (c->hPciMutex && WaitForSingleObject(c->hPciMutex, 50u) == WAIT_OBJECT_0);
+    uint64_t val = 0;
+    int ok = wm_pawnio_exec_u64(c, c->hPawnDev, "ioctl_read_smn", 0x00059800ULL, &val);
+    if (locked) ReleaseMutex(c->hPciMutex);
+    double temp = 0.0;
+    if (ok && wm_decode_amd_tcon((uint32_t)val, &temp)) {
+      out->has_temp = 1;
+      out->temp_c = temp;
+      out->source = "pawnio-smu";
+      out->note = "AMD Tctl (PawnIO)";
+      return 1;
+    }
+  }
+  return 0;
 }
 
 static HANDLE wm_pdh_add(wm_ctx *c, HANDLE hq, const wchar_t *path) {
@@ -2396,6 +2580,11 @@ static wm_temp_res wm_poll_cpu_temp(wm_ctx *c, int has_hwmon_proc, ULONGLONG now
   wm_temp_res res;
   memset(&res, 0, sizeof(res));
 
+  /* Tier 0: Direct PawnIO signed driver (<0.1 ms, real Intel DTS / AMD Tctl die temp) */
+  if (wm_poll_pawnio_temp(c, &res)) {
+    return res;
+  }
+
   /* Tier 1: Shared memory (<0.05 ms; re-probe every 2s when inactive) */
   if (c->shm_active || c->last_shm_ms == 0 || (now_ms - c->last_shm_ms) >= 2000ULL) {
     c->last_shm_ms = now_ms;
@@ -2472,7 +2661,7 @@ static wm_temp_res wm_poll_cpu_temp(wm_ctx *c, int has_hwmon_proc, ULONGLONG now
   res.has_temp = 0;
   res.temp_c = 0.0;
   res.source = "none";
-  res.note = "No CPU temp sensor exposed (run HWiNFO/LHM)";
+  res.note = "No CPU temp sensor exposed (install PawnIO or run HWiNFO/LHM)";
   return res;
 }
 
@@ -2905,10 +3094,13 @@ static void wm_ctx_destroy(wm_ctx *c) {
   }
   if (c->nvml_ready && c->pNvmlShutdown) c->pNvmlShutdown();
   if (c->adl_ready && c->pAdlDestroy && c->adl_ctx) c->pAdlDestroy(c->adl_ctx);
+  if (c->hPawnDev && c->pPawnClose) c->pPawnClose(c->hPawnDev);
+  if (c->hPciMutex) CloseHandle(c->hPciMutex);
   free(c->prev_cpu);
   free(c->proc_buf);
   free(c->prev_procs);
   free(c->out_procs);
+  if (c->hPawnIO) FreeLibrary(c->hPawnIO);
   if (c->hWs2) FreeLibrary(c->hWs2);
   if (c->hAdl) FreeLibrary(c->hAdl);
   if (c->hNvml) FreeLibrary(c->hNvml);
@@ -2975,6 +3167,7 @@ static DWORD WINAPI wm_thread_proc(LPVOID param) {
 
   wm_ctx_load_dlls(c);
   wm_ctx_init_static(c);
+  wm_ctx_init_pawnio(c);
   wm_ctx_init_dxgi(c);
   wm_ctx_init_nvml(c);
   if (!c->nvml_ready) wm_ctx_init_adl(c);

@@ -66,12 +66,13 @@ type metricsCollector struct {
 }
 
 func newMetricsCollector(cfg collectorConfig) *metricsCollector {
+	cpuStatic := readCPUStaticInfo()
 	c := &metricsCollector{
 		cfg:       cfg,
 		hostname:  readHostname(),
-		cpuStatic: readCPUStaticInfo(),
+		cpuStatic: cpuStatic,
 		gpu:       newGPUCollector(),
-		cpuTemp:   newCPUTempCollector(),
+		cpuTemp:   newCPUTempCollector(cpuStatic.Model),
 	}
 	c.pdh = newPDHCollector(c.gpu.NeedsPDHGPU())
 	c.bootTime, _ = readBootAndUptime()
@@ -79,6 +80,9 @@ func newMetricsCollector(cfg collectorConfig) *metricsCollector {
 }
 
 func (c *metricsCollector) Close() {
+	if c.cpuTemp != nil {
+		c.cpuTemp.Close()
+	}
 	if c.pdh != nil {
 		c.pdh.Close()
 	}
