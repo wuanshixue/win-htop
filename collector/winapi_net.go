@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -19,9 +18,15 @@ var (
 
 const (
 	ifOperStatusUp    = 1
+	ifTypeEthernet    = 6
 	ifTypeLoopback    = 24
 	ifTypePropVirtual = 53
+	ifTypeIEEE80211   = 71
 	afInet            = 2
+
+	physMedWirelessLan = 1
+	physMedNative80211 = 9
+	physMed802_3       = 14
 
 	gaaFlagSkipAnycast     = 0x0002
 	gaaFlagSkipMulticast   = 0x0004
@@ -75,17 +80,18 @@ type mibIfRow2 struct {
 }
 
 type netIfSample struct {
-	IfIndex      uint32
-	Alias        string
-	Desc         string
-	Type         uint32
-	Hardware     bool
-	Filter       bool
-	Connector    bool
-	OperUp       bool
-	LinkMbps     uint64
-	InOctets     uint64
-	OutOctets    uint64
+	IfIndex   uint32
+	Alias     string
+	Desc      string
+	Type      uint32
+	PhysMed   uint32
+	Hardware  bool
+	Filter    bool
+	Connector bool
+	OperUp    bool
+	LinkMbps  uint64
+	InOctets  uint64
+	OutOctets uint64
 }
 
 func readAllNetInterfaces() []netIfSample {
@@ -117,6 +123,7 @@ func readAllNetInterfaces() []netIfSample {
 			Alias:     syscall.UTF16ToString(row.Alias[:]),
 			Desc:      syscall.UTF16ToString(row.Description[:]),
 			Type:      row.Type,
+			PhysMed:   row.PhysicalMediumType,
 			Hardware:  (flags & 0x01) != 0,
 			Filter:    false,
 			Connector: (flags & 0x04) != 0,
@@ -129,51 +136,95 @@ func readAllNetInterfaces() []netIfSample {
 	return rows
 }
 
-// selectPrimaryNetInterface picks the active physical NIC (matching preferredIfIndex if set),
-// with a clean VM fallback if no HardwareInterface exists.
+func isWiFiAdapter(ifType, physMed uint32) bool {
+	return ifType == ifTypeIEEE80211 || physMed == physMedNative80211 || physMed == physMedWirelessLan
+}
+
+func isPhysicalNetIf(r netIfSample) bool {
+	if !r.OperUp || r.Filter || r.Type == ifTypeLoopback || r.Type == ifTypePropVirtual {
+		return false
+	}
+	if isVirtualAdapterHint(r.Alias, r.Desc) {
+		return false
+	}
+	if r.Hardware {
+		return true
+	}
+	// Wi-Fi (IfType=71) & physical Ethernet media may omit Hardware/Connector on some WDI/USB drivers.
+	return isWiFiAdapter(r.Type, r.PhysMed) || r.PhysMed == physMed802_3
+}
+
+// selectPrimaryNetInterface picks the active physical NIC (Ethernet or Wi-Fi/WLAN, never requiring
+// ConnectorPresent on Wi-Fi), matching preferredIfIndex with a clean VM fallback.
 func selectPrimaryNetInterface(rows []netIfSample, preferredIfIndex uint32) (netIfSample, bool) {
-	var hwList []netIfSample
-	var fallbackList []netIfSample
+	chosen, _, _, ok := selectActiveNetInterface(rows, nil, preferredIfIndex, 1.0)
+	return chosen, ok
+}
+
+// selectActiveNetInterface tracks per-IfIndex live delta rates across all physical NICs (Ethernet + WLAN),
+// preferring preferredIfIndex when it carries traffic or all NICs are idle, and switching seamlessly when
+// another physical NIC carries live traffic (e.g. Wi-Fi while docked Ethernet is idle).
+func selectActiveNetInterface(rows []netIfSample, prevMap map[uint32]netIfSample, preferredIfIndex uint32, dtSec float64) (netIfSample, float64, float64, bool) {
+	var phys []netIfSample
+	var fallback []netIfSample
 
 	for _, r := range rows {
 		if !r.OperUp || r.Filter || r.Type == ifTypeLoopback {
 			continue
 		}
-		if r.Hardware && r.Connector {
-			if preferredIfIndex != 0 && r.IfIndex == preferredIfIndex {
-				return r, true
-			}
-			hwList = append(hwList, r)
-		} else if r.Type != ifTypePropVirtual {
-			fallbackList = append(fallbackList, r)
+		if isPhysicalNetIf(r) {
+			phys = append(phys, r)
+		} else if r.Type != ifTypePropVirtual && !isVirtualAdapterHint(r.Alias, r.Desc) {
+			fallback = append(fallback, r)
 		}
 	}
 
-	if len(hwList) > 0 {
-		// Prefer highest total traffic, then highest link speed.
-		sort.Slice(hwList, func(i, j int) bool {
-			ti := hwList[i].InOctets + hwList[i].OutOctets
-			tj := hwList[j].InOctets + hwList[j].OutOctets
-			if ti != tj {
-				return ti > tj
-			}
-			return hwList[i].LinkMbps > hwList[j].LinkMbps
-		})
-		return hwList[0], true
+	pool := phys
+	if len(pool) == 0 {
+		pool = fallback
 	}
-
-	if len(fallbackList) > 0 {
-		for _, r := range fallbackList {
-			if preferredIfIndex != 0 && r.IfIndex == preferredIfIndex {
-				return r, true
+	if len(pool) == 0 {
+		for _, r := range rows {
+			if r.OperUp && !r.Filter && r.Type != ifTypeLoopback {
+				pool = append(pool, r)
 			}
 		}
-		sort.Slice(fallbackList, func(i, j int) bool {
-			return (fallbackList[i].InOctets + fallbackList[i].OutOctets) > (fallbackList[j].InOctets + fallbackList[j].OutOctets)
-		})
-		return fallbackList[0], true
 	}
-	return netIfSample{}, false
+	if len(pool) == 0 {
+		return netIfSample{}, 0, 0, false
+	}
+
+	bestIdx := -1
+	bestRx, bestTx, bestRate := 0.0, 0.0, -1.0
+	prefIdx := -1
+	prefRx, prefTx := 0.0, 0.0
+
+	for i, r := range pool {
+		prev, hasPrev := prevMap[r.IfIndex]
+		rx, tx := calcNetRates(prev, hasPrev, r, dtSec)
+		rate := rx + tx
+		if preferredIfIndex != 0 && r.IfIndex == preferredIfIndex {
+			prefIdx = i
+			prefRx, prefTx = rx, tx
+		}
+		if bestIdx < 0 || rate > bestRate {
+			bestIdx = i
+			bestRx, bestTx, bestRate = rx, tx, rate
+		} else if rate == bestRate {
+			b := pool[bestIdx]
+			rt := r.InOctets + r.OutOctets
+			bt := b.InOctets + b.OutOctets
+			if rt > bt || (rt == bt && r.LinkMbps > b.LinkMbps) {
+				bestIdx = i
+				bestRx, bestTx = rx, tx
+			}
+		}
+	}
+
+	if prefIdx >= 0 && ((prefRx+prefTx) > 0 || bestRate <= 0) {
+		return pool[prefIdx], prefRx, prefTx, true
+	}
+	return pool[bestIdx], bestRx, bestTx, true
 }
 
 // calcNetRates computes non-negative RX/TX bytes/sec, safely handling counter resets and interface switches.
@@ -273,15 +324,16 @@ func utf16PtrToString(p *uint16) string {
 }
 
 type ipCandidate struct {
-	IfIndex    uint32
-	Iface      string
-	Desc       string
-	IPv4       string
-	Gateway    string
-	IfType     uint32
-	Metric     uint32
-	Hardware   bool
-	Connector  bool
+	IfIndex   uint32
+	Iface     string
+	Desc      string
+	IPv4      string
+	Gateway   string
+	IfType    uint32
+	PhysMed   uint32
+	Metric    uint32
+	Hardware  bool
+	Connector bool
 }
 
 func isRFC1918(ip string) bool {
@@ -316,7 +368,13 @@ func isProxyTunOrCGNAT(ip string) bool {
 
 func isVirtualAdapterHint(name, desc string) bool {
 	s := strings.ToLower(name + " " + desc)
-	keywords := []string{"vethernet", "hyper-v", "wsl", "clash", "mihomo", "meta tunnel", "wintun", "wireguard", "tailscale", "zerotier", "vmware", "virtualbox", "docker", "loopback", "tap-windows", "openvpn"}
+	keywords := []string{
+		"vethernet", "hyper-v", "wsl", "clash", "mihomo", "meta tunnel", "wintun",
+		"wireguard", "tailscale", "zerotier", "vmware", "virtualbox", "docker",
+		"loopback", "tap-windows", "openvpn", "wi-fi direct", "wifi direct",
+		"bluetooth", "wan miniport", "teredo", "isatap", "6to4", "ip-https",
+		"virtual adapter", "virtual ethernet", "km-test", "npcap", "microsoft hosted network",
+	}
 	for _, kw := range keywords {
 		if strings.Contains(s, kw) {
 			return true
@@ -325,14 +383,14 @@ func isVirtualAdapterHint(name, desc string) bool {
 	return false
 }
 
-// scoreIPv4Candidate ranks IPv4 candidates to reliably pick real physical LAN IPv4
+// scoreIPv4Candidate ranks IPv4 candidates to reliably pick real physical LAN/WLAN IPv4
 // while rejecting proxy TUN (e.g. FlClash 198.18.0.1 with metric 0) and virtual switches.
 func scoreIPv4Candidate(c ipCandidate) int {
 	score := 0
 	if c.Hardware {
 		score += 1000
 	}
-	if c.Connector {
+	if c.Connector || isWiFiAdapter(c.IfType, c.PhysMed) {
 		score += 500
 	}
 	if c.Gateway != "" {
@@ -348,7 +406,7 @@ func scoreIPv4Candidate(c ipCandidate) int {
 		score -= 600
 	}
 	if isVirtualAdapterHint(c.Iface, c.Desc) {
-		score -= 400
+		score -= 500
 	}
 	metricPenalty := int(c.Metric)
 	if metricPenalty > 5000 {
@@ -439,6 +497,7 @@ func readPrimaryIntranetIP(ifRows []netIfSample) (IPInfo, uint32) {
 					IPv4:      ip,
 					Gateway:   gw,
 					IfType:    cur.IfType,
+					PhysMed:   row.PhysMed,
 					Metric:    cur.Ipv4Metric,
 					Hardware:  row.Hardware,
 					Connector: row.Connector,

@@ -1,6 +1,7 @@
 node_modules/
 .scriptc/
-dist/
+dist/*
+!dist/win-htop.exe
 native/*.o
 native/*.a
 native/*.obj

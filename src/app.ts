@@ -13,6 +13,7 @@ import {
 import {
   createInitialSnapshot,
   killProcessByPid,
+  type NativeMetricsProvider,
   startCollector,
 } from "./collector.ts"
 import {
@@ -63,7 +64,7 @@ export interface DashboardController {
   view: (frame: Frame) => void
   onKey: (key: Key) => boolean
   ingestSnapshot: (snap: MetricsSnapshot, status?: CollectorStatus) => void
-  setStatus: (status: CollectorStatus) => void
+  setStatus: (status: CollectorStatus, detail?: string) => void
   setTab: (tab: TabId) => void
   getTab: () => TabId
   getSnapshot: () => MetricsSnapshot
@@ -83,6 +84,7 @@ export function createDashboardController(options: ControllerOptions = {}): Dash
 
   let snap: MetricsSnapshot = options.initialSnapshot ?? createInitialSnapshot()
   let collectorStatus: CollectorStatus = options.initialSnapshot ? "live" : "starting"
+  let statusDetail = ""
   let activeTab: TabId = "overview"
   let paused = false
   let pendingKill: ProcEntry | null = null
@@ -282,6 +284,15 @@ export function createDashboardController(options: ControllerOptions = {}): Dash
         toastOk ? look.bareGreen : look.bareRed,
         footer,
       )
+      return
+    }
+    if (collectorStatus === "fallback") {
+      const reason =
+        statusDetail.length > 0
+          ? statusDetail
+          : "win-metricsd.exe not found (keep beside win-htop.exe)"
+      const msg = `Fallback mode: ${reason} · GPU/Procs/Net unavailable · q quit`
+      text(frame, 2, footer.y, truncate(msg, footer.columns - 4), look.bareAmber, footer)
       return
     }
     const hint =
@@ -537,8 +548,11 @@ export function createDashboardController(options: ControllerOptions = {}): Dash
     view,
     onKey,
     ingestSnapshot,
-    setStatus(status: CollectorStatus) {
+    setStatus(status: CollectorStatus, detail?: string) {
       collectorStatus = status
+      if (detail !== undefined) {
+        statusDetail = detail
+      }
     },
     setTab(tab: TabId) {
       activeTab = tab
@@ -554,6 +568,7 @@ export function createDashboardController(options: ControllerOptions = {}): Dash
 
 export interface StartAppHooks {
   input?: TerminalInput
+  nativeMetrics?: NativeMetricsProvider
   onBeforeStart?: () => void
   onAfterStart?: () => void
   onBeforeExit?: () => void
@@ -594,11 +609,12 @@ export function startWinHtop(hooks: StartAppHooks = {}) {
       onSnapshot: (snap, status) => {
         controller.ingestSnapshot(snap, status)
       },
-      onStatus: (status) => {
-        controller.setStatus(status)
+      onStatus: (status, detail) => {
+        controller.setStatus(status, detail)
       },
     },
     TICK_MS,
+    hooks.nativeMetrics,
   )
 
   const colors = process.env.NO_COLOR ? "none" : "truecolor"

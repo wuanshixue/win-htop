@@ -5,7 +5,7 @@ Real-time Windows system performance monitor built with [`vercel-labs/tui`](http
 ## Features
 
 - **Vercel/Linear dark observability aesthetic**: Pure `#000000` canvas, `#0a0a0a` cut-corner borderless panels, half-block (`▀`) 2× pixel framebuffer with 4×4 Bayer ordered dithering, eighth-cell (`▁▂▃▄▅▆▇█`) anti-aliased area curves, 3×5 pixel KPI digits, 1px gradient bars, live animated Network I/O comet strip, and interactive mouse crosshair + floating tooltip.
-- **All 12 live Windows telemetry metrics** (via ~3.4 ms zero-dependency Go Win32 collector `dist\win-metricsd.exe`):
+- **All 12 live Windows telemetry metrics** (embedded directly in `dist\win-htop.exe` via zero-dependency Win32 C FFI — no external sidecar required):
   1. **CPU usage**: Overall % + per-logical-core % (`NtQuerySystemInformation`), model, P/E topology, live Turbo MHz.
   2. **GPU usage**: Core utilization % + GPU model name (`nvml.dll` for NVIDIA; DXGI + PDH fallback for AMD/Intel).
   3. **CPU temperature**: 4-tier sensor chain (HWiNFO / CoreTemp / Afterburner / AIDA64 shared memory → LibreHardwareMonitor / OpenHardwareMonitor HTTP → PDH ACPI with static-stub detection → honest `N/A` + guidance, never faking a frozen BIOS dummy reading).
@@ -19,7 +19,7 @@ Real-time Windows system performance monitor built with [`vercel-labs/tui`](http
   11. **Intranet IPv4** (prefers physical LAN IP over TUN/vEthernet)
   12. **Interactive htop Process Table**: PID, Name, State (`R`/`S`/`T`), CPU% with inline gradient bar, Memory (MiB + %), Threads — with live sorting, filtering, mouse click/scroll, and confirmed termination.
 - **3 Views**: `Overview` (`1`), `Processes` (`2`), and `Cores & GPU` (`3`), responsive from compact `80×24` up to ultrawide terminals with full CJK/Unicode display-width handling.
-- **Dual Runtime**: Runs either as a standalone ~2.05 MB native Windows binary (`dist\win-htop.exe`, zero Node.js/V8 required) OR directly under Node.js 24+ (`node src/index.ts`).
+- **Single Self-Contained Executable**: Copy `dist\win-htop.exe` (~2.2 MB) alone to any Windows 10/11 x64 PC or laptop — zero Node.js, zero sidecar binaries, zero runtime dependencies. Also runs directly under Node.js 24+ (`node src/index.ts`).
 
 ## Quick Start
 
@@ -31,7 +31,7 @@ Open **Windows Terminal** (recommended for truecolor + mouse support) and run:
 .\dist\win-htop.exe
 ```
 
-`win-htop.exe` automatically spawns `win-metricsd.exe` beside it and terminates it cleanly on exit (zero orphan processes). If `win-metricsd.exe` is unavailable, it gracefully falls back to built-in `node:os` metrics.
+`dist\win-htop.exe` is a **single self-contained ~2.2 MB native Windows executable** with the Win32 telemetry collector embedded directly inside it — copy `win-htop.exe` alone to any Windows 10/11 x64 PC or laptop and run it directly. No `win-metricsd.exe` sidecar or runtime installation is required.
 
 **Double-clicking `dist\win-htop.exe` in Windows Explorer**: When launched standalone in a legacy `conhost.exe` window (rather than an existing terminal/shell), `win-htop.exe` automatically relaunches into **PowerShell 7 (`pwsh.exe`)** inside **Windows Terminal (`wt.exe`)** (or standalone `pwsh.exe` if `wt.exe` is unavailable; if neither is installed, it continues running in-place). Set `WIN_HTOP_NO_RELAUNCH=1` or pass `--no-relaunch` to disable auto-relaunch.
 
@@ -88,22 +88,24 @@ node --test test/ui.test.ts
 # Check 100% static scriptc coverage
 .\node_modules\.bin\tui.cmd check src/index.ts
 
-# Full native build (Go collector + Win32 VT FFI helper + dist\win-htop.exe)
+# Single-file native build (Win32 console + embedded telemetry FFI -> dist\win-htop.exe)
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1
 # Or with a portable Zig folder:
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1 -ZigDir C:\path\to\zig
+# Optional: also build dist\win-metricsd.exe for `node src/index.ts` dev mode:
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1 -WithCollector
 ```
 
 ## Project Layout
 
 - `src/index.ts` — Pure TypeScript entry point (Node.js 24+ & `tui check`)
-- `src/native-entry.ts` — Native entry point with Win32 VT console + UTF-8 CP 65001 FFI setup
+- `src/native-entry.ts` — Native entry point with Win32 VT console + embedded native telemetry FFI
 - `src/app.ts` — Main app loop, header/footer, keybindings, mouse handling
 - `src/pixel.ts` — Half-block pixel framebuffer, Bayer dithering, eighth-cell curves, 3×5 pixel digits, 1px bars
 - `src/views/` — `overview.ts`, `processes.ts`, `cores-gpu.ts`
 - `src/procs.ts` — Process filtering, sorting, rendering, hit-testing
-- `src/collector.ts` — `win-metricsd.exe` NDJSON sidecar client + `node:os` fallback
+- `src/collector.ts` — Pluggable native FFI / sidecar NDJSON telemetry client + `node:os` fallback
 - `src/win-tty.ts` — Windows resize-polling `TerminalOutput` wrapper
-- `native/win_console.c`, `native/ffi.json` — Minimal Win32 FFI helper for native VT input/output & UTF-8 code page
-- `collector/` — Pure Go zero-dependency Windows telemetry sidecar (`dist\win-metricsd.exe`)
+- `native/win_console.c`, `native/win_metrics.c`, `native/ffi.json` — Minimal Win32 FFI helpers for native VT input/output, Explorer relaunch, and embedded system telemetry
+- `collector/` — Optional Go telemetry sidecar (`dist\win-metricsd.exe`) for `node src/index.ts` dev mode
 - `test/ui.test.ts` — Headless `createTestApp` & parser unit tests

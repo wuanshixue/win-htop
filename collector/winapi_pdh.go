@@ -43,17 +43,18 @@ type pdhThermalReading struct {
 }
 
 type pdhCollector struct {
-	hQuery          uintptr
-	hThermalQuery   uintptr
-	hCPUPerf        uintptr
-	hPagefile       uintptr
-	hThermalHigh    uintptr
-	hThermalLow     uintptr
-	hGPUEngine      uintptr
-	hGPUMemDed      uintptr
-	includeGPU      bool
-	collectedCount  int
-	thermalCount    int
+	hQuery         uintptr
+	hThermalQuery  uintptr
+	hCPUPerf       uintptr
+	hPagefile      uintptr
+	hThermalHigh   uintptr
+	hThermalLow    uintptr
+	hGPUEngine     uintptr
+	hGPUMemDed     uintptr
+	hGPUMemShared  uintptr
+	includeGPU     bool
+	collectedCount int
+	thermalCount   int
 }
 
 func newPDHCollector(includeGPU bool) *pdhCollector {
@@ -66,14 +67,12 @@ func newPDHCollector(includeGPU bool) *pdhCollector {
 		return nil
 	}
 	p := &pdhCollector{
-		hQuery:     hQ,
-		includeGPU: includeGPU,
+		hQuery: hQ,
 	}
 	p.hCPUPerf = p.addCounterTo(p.hQuery, `\Processor Information(_Total)\% Processor Performance`)
 	p.hPagefile = p.addCounterTo(p.hQuery, `\Paging File(_Total)\% Usage`)
 	if includeGPU {
-		p.hGPUEngine = p.addCounterTo(p.hQuery, `\GPU Engine(*)\Utilization Percentage`)
-		p.hGPUMemDed = p.addCounterTo(p.hQuery, `\GPU Adapter Memory(*)\Dedicated Usage`)
+		p.EnsureGPU()
 	}
 
 	// Keep ACPI thermal zone in a separate PDH query so AML _TMP latency never slows hot ticks.
@@ -86,6 +85,16 @@ func newPDHCollector(includeGPU bool) *pdhCollector {
 		}
 	}
 	return p
+}
+
+func (p *pdhCollector) EnsureGPU() {
+	if p == nil || p.hQuery == 0 || p.includeGPU {
+		return
+	}
+	p.hGPUEngine = p.addCounterTo(p.hQuery, `\GPU Engine(*)\Utilization Percentage`)
+	p.hGPUMemDed = p.addCounterTo(p.hQuery, `\GPU Adapter Memory(*)\Dedicated Usage`)
+	p.hGPUMemShared = p.addCounterTo(p.hQuery, `\GPU Adapter Memory(*)\Shared Usage`)
+	p.includeGPU = true
 }
 
 func (p *pdhCollector) addCounterTo(hQ uintptr, path string) uintptr {
@@ -256,11 +265,11 @@ func (p *pdhCollector) ReadThermalZones() []pdhThermalReading {
 	return out
 }
 
-// ReadGPUByLUID returns PDH GPU Engine max engine utilization % and Dedicated VRAM used (MB)
-// matched to the DXGI adapter's LUID prefix (e.g. "luid_0x00000000_0x0000AE31").
-func (p *pdhCollector) ReadGPUByLUID(luidPrefix string) (utilPct *float64, vramUsedMB *float64) {
+// ReadGPUByLUID returns PDH GPU Engine max engine utilization %, Dedicated VRAM used (MB),
+// and Shared GPU memory used (MB) matched to the DXGI adapter's LUID prefix (empty prefix matches all).
+func (p *pdhCollector) ReadGPUByLUID(luidPrefix string) (utilPct *float64, dedUsedMB *float64, sharedUsedMB *float64) {
 	if p == nil || !p.includeGPU || p.collectedCount < 2 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	luidLower := strings.ToLower(luidPrefix)
 
@@ -296,10 +305,21 @@ func (p *pdhCollector) ReadGPUByLUID(luidPrefix string) (utilPct *float64, vramU
 			if luidLower != "" && !strings.Contains(lower, luidLower) {
 				continue
 			}
-			vramUsedMB = round1Ptr(it.Value / mibBytes)
+			dedUsedMB = round1Ptr(it.Value / mibBytes)
 			break
 		}
 	}
 
-	return utilPct, vramUsedMB
+	if p.hGPUMemShared != 0 {
+		for _, it := range p.readArray(p.hGPUMemShared) {
+			lower := strings.ToLower(it.Name)
+			if luidLower != "" && !strings.Contains(lower, luidLower) {
+				continue
+			}
+			sharedUsedMB = round1Ptr(it.Value / mibBytes)
+			break
+		}
+	}
+
+	return utilPct, dedUsedMB, sharedUsedMB
 }

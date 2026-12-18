@@ -66,6 +66,35 @@ func TestIPScoringDefeatsFlClashAndVEthernet(t *testing.T) {
 	}
 }
 
+func TestWLANIfType71WithoutConnectorPresent(t *testing.T) {
+	// Laptop Wi-Fi often has Hardware=true, Connector=false (no physical cable jack).
+	cands := []ipCandidate{
+		{IfIndex: 30, Iface: "FlClash", Desc: "Meta Tunnel", IPv4: "198.18.0.1", Gateway: "198.18.0.2", IfType: ifTypePropVirtual, Metric: 0},
+		{IfIndex: 14, Iface: "本地连接* 10", Desc: "Microsoft Wi-Fi Direct Virtual Adapter", IPv4: "192.168.137.1", IfType: ifTypeIEEE80211, PhysMed: physMedNative80211, Metric: 25},
+		{IfIndex: 12, Iface: "WLAN", Desc: "Intel(R) Wi-Fi 6E AX211 160MHz", IPv4: "192.168.1.88", Gateway: "192.168.1.1", IfType: ifTypeIEEE80211, PhysMed: physMedNative80211, Hardware: true, Connector: false, Metric: 35},
+	}
+	info, idx := selectPrimaryIP(cands)
+	if info.IPv4 != "192.168.1.88" || info.Iface != "WLAN" || idx != 12 {
+		t.Fatalf("WLAN IP selection got (%+v, idx=%d), want 192.168.1.88 WLAN idx=12", info, idx)
+	}
+
+	// Active WLAN delta must beat idle Ethernet dock with larger historical InOctets
+	rows := []netIfSample{
+		{IfIndex: 8, Alias: "以太网", Desc: "Realtek USB GbE", Type: ifTypeEthernet, PhysMed: physMed802_3, Hardware: true, Connector: true, OperUp: true, LinkMbps: 1000, InOctets: 500_000_000, OutOctets: 100_000_000},
+		{IfIndex: 12, Alias: "WLAN", Desc: "Intel(R) Wi-Fi 6E AX211", Type: ifTypeIEEE80211, PhysMed: physMedNative80211, Hardware: true, Connector: false, OperUp: true, LinkMbps: 1201, InOctets: 2_000_000, OutOctets: 500_000},
+		{IfIndex: 30, Alias: "FlClash", Desc: "Meta Tunnel", Type: ifTypePropVirtual, OperUp: true, InOctets: 999_999_999, OutOctets: 999_999_999},
+		{IfIndex: 15, Alias: "蓝牙网络连接", Desc: "Bluetooth Device (Personal Area Network)", Type: ifTypeEthernet, Hardware: true, Connector: true, OperUp: true, InOctets: 100},
+	}
+	prevMap := map[uint32]netIfSample{
+		8:  {IfIndex: 8, InOctets: 500_000_000, OutOctets: 100_000_000},
+		12: {IfIndex: 12, InOctets: 1_500_000, OutOctets: 400_000},
+	}
+	chosen, rx, tx, ok := selectActiveNetInterface(rows, prevMap, 8, 1.0)
+	if !ok || chosen.IfIndex != 12 || chosen.Alias != "WLAN" || math.Abs(rx-500_000) > 1 || math.Abs(tx-100_000) > 1 {
+		t.Fatalf("selectActiveNetInterface got (%+v, rx=%.1f, tx=%.1f, ok=%v), want WLAN idx=12 rx=500000 tx=100000", chosen, rx, tx, ok)
+	}
+}
+
 func TestIPScoringVirtualMachineAndEmptyFallback(t *testing.T) {
 	// VM with only synthetic NIC (no HardwareInterface) vs Clash TUN
 	vmCandidates := []ipCandidate{

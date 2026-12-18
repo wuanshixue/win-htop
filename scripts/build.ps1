@@ -1,5 +1,6 @@
 param(
   [string]$ZigDir = "",
+  [switch]$WithCollector,
   [switch]$SkipCollector,
   [switch]$SkipFfi
 )
@@ -20,14 +21,14 @@ if ($ZigDir -ne "") {
 
 New-Item -ItemType Directory -Force -Path (Join-Path $Root "dist") | Out-Null
 
-# 2. Build Go telemetry collector sidecar if Go is installed and collector/ exists
-if (-not $SkipCollector -and (Test-Path (Join-Path $Root "collector\go.mod"))) {
+# 2. Optionally build Go telemetry collector sidecar (only needed for `node src/index.ts` dev mode)
+if ($WithCollector -and -not $SkipCollector -and (Test-Path (Join-Path $Root "collector\go.mod"))) {
   if (Get-Command go -ErrorAction SilentlyContinue) {
     Write-Host "[1/4] Building dist\win-metricsd.exe (Go CGO_ENABLED=0)..." -ForegroundColor Cyan
     Push-Location (Join-Path $Root "collector")
     try {
       $env:CGO_ENABLED = "0"
-      & go build -ldflags="-s -w" -o "..\dist\win-metricsd.exe" .
+      & go build -buildvcs=false -ldflags="-s -w" -o "..\dist\win-metricsd.exe" .
       if ($LASTEXITCODE -ne 0) { throw "go build failed with exit code $LASTEXITCODE" }
     } finally {
       Pop-Location
@@ -50,13 +51,18 @@ Write-Host "[3/4] Checking static coverage (tui check src/index.ts)..." -Foregro
 & (Join-Path $Root "node_modules\.bin\tui.cmd") check src/index.ts
 if ($LASTEXITCODE -ne 0) { throw "tui check failed" }
 
-# 5. Compile native Win32 console VT FFI helper and build dist\win-htop.exe
+# 5. Compile native Win32 console + embedded telemetry FFI helpers and build dist\win-htop.exe
 if (-not $SkipFfi) {
-  Write-Host "[4/4] Building native Win32 console FFI helper and dist\win-htop.exe..." -ForegroundColor Cyan
+  Write-Host "[4/4] Building native Win32 FFI helpers (console + metrics) and dist\win-htop.exe..." -ForegroundColor Cyan
   & zig cc -target x86_64-windows-gnu -O2 -c native/win_console.c -o native/win_console.o
   if ($LASTEXITCODE -ne 0) { throw "zig cc failed for native/win_console.c" }
   & zig ar rcs native/libwin_console.a native/win_console.o
   if ($LASTEXITCODE -ne 0) { throw "zig ar failed for native/libwin_console.a" }
+
+  & zig cc -target x86_64-windows-gnu -O2 -c native/win_metrics.c -o native/win_metrics.o
+  if ($LASTEXITCODE -ne 0) { throw "zig cc failed for native/win_metrics.c" }
+  & zig ar rcs native/libwin_metrics.a native/win_metrics.o
+  if ($LASTEXITCODE -ne 0) { throw "zig ar failed for native/libwin_metrics.a" }
 
   & $scriptcExe build src/native-entry.ts --ffi native/ffi.json -o dist/win-htop.exe --no-keep-llvm --optimization release --strip --define 'process.env.NODE_ENV=\"production\"'
 } else {

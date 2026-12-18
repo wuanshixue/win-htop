@@ -1,5 +1,6 @@
 import type { TerminalInput } from "tui"
 import { startWinHtop } from "./app.ts"
+import type { NativeMetricsProvider } from "./collector.ts"
 
 declare function winConsoleSave(): number
 declare function winConsoleIsTty(): number
@@ -10,6 +11,11 @@ declare function winConsolePollByte(): number
 declare function winConsoleRestore(): void
 declare function winConsoleIsStandalone(): number
 declare function winConsoleRelaunchPwsh(): number
+
+declare function winMetricsStart(intervalMs: number, maxProcs: number): number
+declare function winMetricsStop(): void
+declare function winMetricsTakeSnapshot(): number
+declare function winMetricsReadU32(): number
 
 function hasNoRelaunchArg(): boolean {
   const argv = process.argv
@@ -127,15 +133,52 @@ function createNativeTerminalInput(): TerminalInput & { dispose: () => void } {
   }
 }
 
+function createEmbeddedNativeMetrics(): NativeMetricsProvider {
+  const decoder = new TextDecoder("utf-8")
+  let running = false
+
+  return {
+    start(intervalMs: number, maxProcs: number) {
+      const ok = winMetricsStart(intervalMs, maxProcs) !== 0
+      running = ok
+      return ok
+    },
+    stop() {
+      if (!running) return
+      running = false
+      winMetricsStop()
+    },
+    pollSnapshotJson() {
+      if (!running) return null
+      const len = winMetricsTakeSnapshot()
+      if (len <= 0) return null
+      const buf = new Uint8Array(len)
+      const words = (len + 3) >> 2
+      let offset = 0
+      for (let i = 0; i < words; i++) {
+        const w = winMetricsReadU32()
+        if (offset < len) buf[offset++] = w & 0xff
+        if (offset < len) buf[offset++] = (w >>> 8) & 0xff
+        if (offset < len) buf[offset++] = (w >>> 16) & 0xff
+        if (offset < len) buf[offset++] = (w >>> 24) & 0xff
+      }
+      return decoder.decode(buf)
+    },
+  }
+}
+
 const nativeInput = createNativeTerminalInput()
+const embeddedMetrics = createEmbeddedNativeMetrics()
 
 startWinHtop({
   input: nativeInput,
+  nativeMetrics: embeddedMetrics,
   onBeforeStart: () => {
     winConsoleSave()
     winConsoleEnableVt()
   },
   onBeforeExit: () => {
+    embeddedMetrics.stop()
     nativeInput.dispose()
     winConsoleRestore()
   },

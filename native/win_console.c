@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <stddef.h>
 #include <windows.h>
+#include <shellapi.h>
 #include <tlhelp32.h>
 
 #ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
@@ -229,6 +230,7 @@ void win_console_restore(void) {
 
 typedef BOOL (WINAPI *pfn_is_window_visible)(HWND);
 typedef LPWSTR *(WINAPI *pfn_command_line_to_argv_w)(LPCWSTR, int *);
+typedef BOOL (WINAPI *pfn_shell_execute_ex_w)(SHELLEXECUTEINFOW *);
 
 typedef struct {
   WCHAR *data;
@@ -374,7 +376,7 @@ static int build_wt_pwsh_cmdline(
     const WCHAR *cwd_path,
     const WCHAR *pwsh_path,
     const WCHAR *ps_cmd) {
-  wbuf_append_win32_arg(cmd, wt_path, 0);
+  if (wt_path != NULL) wbuf_append_win32_arg(cmd, wt_path, 0);
   wbuf_append_win32_arg(cmd, L"--title", 0);
   wbuf_append_win32_arg(cmd, L"win-htop", 0);
   if (cwd_path != NULL && cwd_path[0] != L'\0') {
@@ -405,7 +407,7 @@ static int build_wt_only_cmdline(
     const WCHAR *exe_path,
     LPWSTR *argv,
     int argc) {
-  wbuf_append_win32_arg(cmd, wt_path, 0);
+  if (wt_path != NULL) wbuf_append_win32_arg(cmd, wt_path, 0);
   wbuf_append_win32_arg(cmd, L"--title", 0);
   wbuf_append_win32_arg(cmd, L"win-htop", 0);
   if (cwd_path != NULL && cwd_path[0] != L'\0') {
@@ -450,6 +452,48 @@ static int spawn_relaunch_process(
   if (pi.hThread != NULL) CloseHandle(pi.hThread);
   if (pi.hProcess != NULL) CloseHandle(pi.hProcess);
   return 1;
+}
+
+/**
+ * Launches wt.exe with `params` (arguments only, no program name).
+ * Primary: ShellExecuteExW (verb "open"), which activates the MSIX
+ * App Execution Alias through the shell exactly like Explorer/Run does.
+ * SEE_MASK_NOASYNC makes the call finish before we exit the process.
+ * Fallback: CreateProcessW with "<wt_path> <params>" built into `cmd_storage`.
+ */
+static int launch_wt(
+    const WCHAR *wt_path,
+    const WCHAR *params,
+    const WCHAR *cwd_path,
+    WCHAR *cmd_storage,
+    size_t cmd_cap) {
+  HMODULE hShell32 = GetModuleHandleA("shell32.dll");
+  if (hShell32 == NULL) hShell32 = LoadLibraryA("shell32.dll");
+  if (hShell32 != NULL) {
+    pfn_shell_execute_ex_w fnExec =
+        (pfn_shell_execute_ex_w)(void *)GetProcAddress(hShell32, "ShellExecuteExW");
+    if (fnExec != NULL) {
+      SHELLEXECUTEINFOW sei;
+      ZeroMemory(&sei, sizeof(sei));
+      sei.cbSize = (DWORD)sizeof(sei);
+      sei.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+      sei.lpVerb = L"open";
+      sei.lpFile = wt_path;
+      sei.lpParameters = params;
+      sei.lpDirectory = (cwd_path != NULL && cwd_path[0] != L'\0') ? cwd_path : NULL;
+      sei.nShow = SW_SHOWNORMAL;
+      if (fnExec(&sei)) return 1;
+    }
+  }
+
+  WBuf cmd;
+  wbuf_init(&cmd, cmd_storage, cmd_cap);
+  wbuf_append_win32_arg(&cmd, wt_path, 0);
+  wbuf_putc(&cmd, L' ');
+  wbuf_puts(&cmd, params);
+  if (cmd.overflow) return 0;
+  return spawn_relaunch_process(
+      wt_path, cmd_storage, cwd_path, DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, NULL);
 }
 
 static int is_parent_explorer(void) {
@@ -529,6 +573,7 @@ typedef struct {
   WCHAR exe_path[4096];
   WCHAR cwd_path[4096];
   WCHAR ps_cmd[16384];
+  WCHAR params[32768];
   WCHAR cmdline[32768];
   WCHAR prev_no_relaunch[64];
 } RelaunchBufs;
@@ -577,21 +622,16 @@ int win_console_relaunch_pwsh(void) {
 
   WBuf ps;
   WBuf cmd;
+  wbuf_init(&ps, bufs->ps_cmd, 16384);
   if (has_pwsh) {
-    wbuf_init(&ps, bufs->ps_cmd, 16384);
     build_ps_command(&ps, bufs->exe_path, argv, argc);
   }
 
   /* 1. Preferred: Windows Terminal hosting pwsh 7 */
   if (has_wt && has_pwsh && !ps.overflow) {
-    wbuf_init(&cmd, bufs->cmdline, 32768);
-    if (build_wt_pwsh_cmdline(&cmd, bufs->wt_path, bufs->cwd_path, bufs->pwsh_path, bufs->ps_cmd)) {
-      if (spawn_relaunch_process(
-              bufs->wt_path,
-              bufs->cmdline,
-              bufs->cwd_path,
-              DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
-              NULL)) {
+    wbuf_init(&cmd, bufs->params, 32768);
+    if (build_wt_pwsh_cmdline(&cmd, NULL, bufs->cwd_path, bufs->pwsh_path, bufs->ps_cmd)) {
+      if (launch_wt(bufs->wt_path, bufs->params, bufs->cwd_path, bufs->cmdline, 32768)) {
         launched = 1;
         goto cleanup;
       }
@@ -621,14 +661,9 @@ int win_console_relaunch_pwsh(void) {
 
   /* 3. Fallback: Windows Terminal hosting win-htop directly (if pwsh 7 absent) */
   if (has_wt) {
-    wbuf_init(&cmd, bufs->cmdline, 32768);
-    if (build_wt_only_cmdline(&cmd, bufs->wt_path, bufs->cwd_path, bufs->exe_path, argv, argc)) {
-      if (spawn_relaunch_process(
-              bufs->wt_path,
-              bufs->cmdline,
-              bufs->cwd_path,
-              DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
-              NULL)) {
+    wbuf_init(&cmd, bufs->params, 32768);
+    if (build_wt_only_cmdline(&cmd, NULL, bufs->cwd_path, bufs->exe_path, argv, argc)) {
+      if (launch_wt(bufs->wt_path, bufs->params, bufs->cwd_path, bufs->cmdline, 32768)) {
         launched = 1;
         goto cleanup;
       }

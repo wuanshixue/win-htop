@@ -2,7 +2,12 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { createTestApp } from "tui"
 import { createDashboardController } from "../src/app.ts"
-import { findCollectorBinary, parseSnapshotLine } from "../src/collector.ts"
+import {
+  findCollectorBinary,
+  type NativeMetricsProvider,
+  parseSnapshotLine,
+  startCollector,
+} from "../src/collector.ts"
 import { formatBytes, formatRate, formatUptime, padEndWidth, padStartWidth } from "../src/format.ts"
 import { filterAndSortProcs } from "../src/procs.ts"
 import type { MetricsSnapshot } from "../src/types.ts"
@@ -292,4 +297,71 @@ test("Chart at 0% utilization keeps live dot above X-axis timestamps", () => {
   assert.ok(axisLine, "expected X-axis timestamp row")
   const chartPart = axisLine.slice(0, 82)
   assert.doesNotMatch(chartPart, /●/)
+})
+
+test("startCollector uses NativeMetricsProvider when WIN_HTOP_COLLECTOR is unset", async () => {
+  const prev = process.env.WIN_HTOP_COLLECTOR
+  delete process.env.WIN_HTOP_COLLECTOR
+  const sample = sampleSnapshot(55)
+  let started = false
+  let stopped = false
+  let delivered = false
+  const provider: NativeMetricsProvider = {
+    start() {
+      started = true
+      return true
+    },
+    stop() {
+      stopped = true
+    },
+    pollSnapshotJson() {
+      if (delivered) return null
+      delivered = true
+      return JSON.stringify(sample)
+    },
+  }
+  const gotSnapshots: MetricsSnapshot[] = []
+  const statuses: string[] = []
+  const client = startCollector(
+    {
+      onSnapshot(snap) {
+        gotSnapshots.push(snap)
+      },
+      onStatus(status) {
+        statuses.push(status)
+      },
+    },
+    1000,
+    provider,
+  )
+  try {
+    await new Promise((r) => setTimeout(r, 120))
+    assert.equal(started, true)
+    assert.equal(client.binaryPath(), "embedded")
+    assert.equal(client.status(), "live")
+    assert.ok(gotSnapshots.length >= 1)
+    assert.equal(gotSnapshots[0]?.hostname, sample.hostname)
+    assert.ok(statuses.includes("live"))
+  } finally {
+    client.stop()
+    assert.equal(stopped, true)
+    if (prev === undefined) delete process.env.WIN_HTOP_COLLECTOR
+    else process.env.WIN_HTOP_COLLECTOR = prev
+  }
+})
+
+test("Fallback status renders clear diagnostic hint in footer", () => {
+  const snap = sampleSnapshot(null)
+  const controller = createDashboardController({ initialSnapshot: snap })
+  controller.setStatus("fallback", "win-metricsd.exe not found (keep beside win-htop.exe)")
+  const app = createTestApp({
+    columns: 120,
+    rows: 28,
+    colors: "truecolor",
+    view: controller.view,
+    keys: controller.onKey,
+  })
+  const screen = app.screen().join("\n")
+  assert.match(screen, /Fallback/)
+  assert.match(screen, /Fallback mode: win-metricsd\.exe not found/)
 })

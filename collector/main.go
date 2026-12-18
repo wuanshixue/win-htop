@@ -57,8 +57,7 @@ type metricsCollector struct {
 	procBuf   []byte
 	prevCPU   []sysProcPerfInfo
 	prevProcs map[uint32]rawProcSnap
-	prevNet   netIfSample
-	hasNet    bool
+	prevNets  map[uint32]netIfSample
 	prevTick  time.Time
 
 	cachedIP      IPInfo
@@ -100,10 +99,9 @@ func (c *metricsCollector) Baseline() {
 	ifRows := readAllNetInterfaces()
 	c.cachedIP, c.preferredIfIx = readPrimaryIntranetIP(ifRows)
 	c.lastIPProbe = now
-
-	if primaryNet, ok := selectPrimaryNetInterface(ifRows, c.preferredIfIx); ok {
-		c.prevNet = primaryNet
-		c.hasNet = true
+	c.prevNets = make(map[uint32]netIfSample, len(ifRows))
+	for _, r := range ifRows {
+		c.prevNets[r.IfIndex] = r
 	}
 	if c.pdh != nil {
 		c.pdh.Collect()
@@ -157,8 +155,7 @@ func (c *metricsCollector) CollectSnapshot() Snapshot {
 		c.lastIPProbe = now
 	}
 	netInfo := NetInfo{Iface: "N/A"}
-	if curNet, ok := selectPrimaryNetInterface(ifRows, c.preferredIfIx); ok {
-		rxBps, txBps := calcNetRates(c.prevNet, c.hasNet, curNet, dtSec)
+	if curNet, rxBps, txBps, ok := selectActiveNetInterface(ifRows, c.prevNets, c.preferredIfIx, dtSec); ok {
 		netInfo = NetInfo{
 			Iface:        curNet.Alias,
 			LinkMbps:     curNet.LinkMbps,
@@ -167,9 +164,12 @@ func (c *metricsCollector) CollectSnapshot() Snapshot {
 			RxTotalBytes: curNet.InOctets,
 			TxTotalBytes: curNet.OutOctets,
 		}
-		c.prevNet = curNet
-		c.hasNet = true
 	}
+	nextNets := make(map[uint32]netIfSample, len(ifRows))
+	for _, r := range ifRows {
+		nextNets[r.IfIndex] = r
+	}
+	c.prevNets = nextNets
 
 	// 6. Process Table (all active non-idle processes + HWMon process detection for Temp Tier 2)
 	curProcs, hasHWMonProc := readProcessSnapshot(&c.procBuf)

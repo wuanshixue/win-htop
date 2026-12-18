@@ -54,8 +54,32 @@
       "symbol": "win_console_relaunch_pwsh",
       "params": [],
       "returns": "i32"
+    },
+    {
+      "name": "winMetricsStart",
+      "symbol": "win_metrics_start",
+      "params": ["i32", "i32"],
+      "returns": "i32"
+    },
+    {
+      "name": "winMetricsStop",
+      "symbol": "win_metrics_stop",
+      "params": [],
+      "returns": "void"
+    },
+    {
+      "name": "winMetricsTakeSnapshot",
+      "symbol": "win_metrics_take_snapshot",
+      "params": [],
+      "returns": "i32"
+    },
+    {
+      "name": "winMetricsReadU32",
+      "symbol": "win_metrics_read_u32",
+      "params": [],
+      "returns": "i32"
     }
   ],
-  "libraries": ["./libwin_console.a"],
+  "libraries": ["./libwin_console.a", "./libwin_metrics.a"],
   "system_libraries": []
 }

@@ -239,6 +239,12 @@ export interface CollectorCallbacks {
   onStatus: (status: CollectorStatus, detail: string) => void
 }
 
+export interface NativeMetricsProvider {
+  start: (intervalMs: number, maxProcs: number) => boolean
+  stop: () => void
+  pollSnapshotJson: () => string | null
+}
+
 export interface CollectorClient {
   stop: () => void
   status: () => CollectorStatus
@@ -248,6 +254,7 @@ export interface CollectorClient {
 export function startCollector(
   callbacks: CollectorCallbacks,
   intervalMs = 1000,
+  nativeMetrics?: NativeMetricsProvider,
 ): CollectorClient {
   let stopped = false
   let currentStatus: CollectorStatus = "starting"
@@ -256,12 +263,21 @@ export function startCollector(
   let lineBuffer = ""
   let fallbackTimer: ReturnType<typeof setInterval> | null = null
   let retryTimer: ReturnType<typeof setTimeout> | null = null
+  let nativePollTimer: ReturnType<typeof setInterval> | null = null
+  let nativeStarted = false
   let prevCpuTicks = readCpuTicks()
 
   function stopFallback() {
     if (fallbackTimer !== null) {
       clearInterval(fallbackTimer)
       fallbackTimer = null
+    }
+  }
+
+  function stopNativePoll() {
+    if (nativePollTimer !== null) {
+      clearInterval(nativePollTimer)
+      nativePollTimer = null
     }
   }
 
@@ -317,7 +333,7 @@ export function startCollector(
     const found = findCollectorBinary()
     binaryPath = found
     if (!found) {
-      enterFallback("Collector binary win-metricsd.exe not found")
+      enterFallback("win-metricsd.exe not found (keep beside win-htop.exe)")
       return
     }
     lineBuffer = ""
@@ -367,15 +383,52 @@ export function startCollector(
     })
   }
 
-  launchSidecar()
+  const envOverride = process.env.WIN_HTOP_COLLECTOR
+  const hasEnvOverride = envOverride !== undefined && envOverride.trim().length > 0
+
+  if (nativeMetrics && !hasEnvOverride) {
+    binaryPath = "embedded"
+    currentStatus = "starting"
+    callbacks.onStatus("starting", "embedded")
+    if (nativeMetrics.start(intervalMs, 120)) {
+      nativeStarted = true
+      nativePollTimer = setInterval(() => {
+        if (stopped) return
+        const line = nativeMetrics.pollSnapshotJson()
+        if (!line) return
+        const snap = parseSnapshotLine(line)
+        if (snap) {
+          stopFallback()
+          if (currentStatus !== "live") {
+            currentStatus = "live"
+            callbacks.onStatus("live", "embedded")
+          }
+          callbacks.onSnapshot(snap, "live")
+        }
+      }, 50)
+    } else {
+      enterFallback("Embedded native collector failed to start")
+    }
+  } else {
+    launchSidecar()
+  }
 
   return {
     stop() {
       stopped = true
       stopFallback()
+      stopNativePoll()
       if (retryTimer !== null) {
         clearTimeout(retryTimer)
         retryTimer = null
+      }
+      if (nativeStarted && nativeMetrics) {
+        nativeStarted = false
+        try {
+          nativeMetrics.stop()
+        } catch {
+          // ignore
+        }
       }
       if (child !== null) {
         const active = child
