@@ -374,6 +374,69 @@ func TestPawnIODecoders(t *testing.T) {
 	}
 }
 
+func TestMultiGPUOptimusLogicAndSchema(t *testing.T) {
+	// 1. Kind classification
+	if got := classifyGPUKind("intel", 128); got != "integrated" {
+		t.Fatalf("intel 128MB kind = %q, want integrated", got)
+	}
+	if got := classifyGPUKind("intel", 16384); got != "discrete" {
+		t.Fatalf("intel 16GB kind = %q, want discrete", got)
+	}
+	if got := classifyGPUKind("amd", 1024); got != "integrated" {
+		t.Fatalf("amd 1024MB kind = %q, want integrated", got)
+	}
+	if got := classifyGPUKind("nvidia", 8188); got != "discrete" {
+		t.Fatalf("nvidia 8GB kind = %q, want discrete", got)
+	}
+
+	// 2. Optimus DXGI + NVML binding & PDH-needed check
+	gc := &gpuCollector{
+		nvmlReady: true,
+		dxgiList: []dxgiAdapterStatic{
+			{Available: true, Name: "Intel(R) Iris(R) Xe Graphics", Vendor: "intel", Kind: "integrated", LUIDPrefix: "luid_0x00000000_0x00001111", VRAMTotalMB: 128, SharedMB: 8064, NVMLIdx: -1},
+			{Available: true, Name: "NVIDIA GeForce RTX 4060 Laptop GPU", Vendor: "nvidia", Kind: "discrete", LUIDPrefix: "luid_0x00000000_0x00002222", VRAMTotalMB: 8188, SharedMB: 8064, NVMLIdx: -1},
+		},
+		nvmlDevs: []nvmlDeviceEntry{
+			{Handle: 1, Name: "NVIDIA GeForce RTX 4060 Laptop GPU"},
+		},
+	}
+	bindDXGINVML(gc.dxgiList, gc.nvmlDevs)
+	if gc.dxgiList[0].NVMLIdx != -1 || gc.dxgiList[1].NVMLIdx != 0 {
+		t.Fatalf("bindDXGINVML got [%d, %d], want [-1, 0]", gc.dxgiList[0].NVMLIdx, gc.dxgiList[1].NVMLIdx)
+	}
+	if !gc.NeedsPDHGPU() {
+		t.Fatalf("Optimus dual-GPU must keep NeedsPDHGPU() == true even when NVML is ready")
+	}
+
+	// 3. Shared VRAM vs Dedicated VRAM
+	g0 := GPUDevice{Index: 0, Name: gc.dxgiList[0].Name, Vendor: "intel", Kind: "integrated", Source: "dxgi+pdh", UsagePct: round1Ptr(18.2)}
+	computePDHVRAM(gc.dxgiList[0], round1Ptr(90.0), round1Ptr(1150.5), &g0)
+	if !g0.SharedVRAM || g0.VRAMUsedMB == nil || math.Abs(*g0.VRAMUsedMB-1240.5) > 0.05 || g0.VRAMTotalMB == nil || math.Abs(*g0.VRAMTotalMB-8192.0) > 0.05 {
+		t.Fatalf("iGPU shared VRAM mismatch: %+v", g0)
+	}
+	g1 := GPUDevice{Index: 1, Name: gc.dxgiList[1].Name, Vendor: "nvidia", Kind: "discrete", Source: "nvml", UsagePct: round1Ptr(0.0), TempC: round1Ptr(38.0), PowerW: round1Ptr(5.2), FanPct: round1Ptr(0.0)}
+	computePDHVRAM(gc.dxgiList[1], round1Ptr(210.0), round1Ptr(40.0), &g1)
+	if g1.SharedVRAM || g1.VRAMUsedMB == nil || math.Abs(*g1.VRAMUsedMB-210.0) > 0.05 || g1.VRAMTotalMB == nil || math.Abs(*g1.VRAMTotalMB-8188.0) > 0.05 {
+		t.Fatalf("dGPU dedicated VRAM mismatch: %+v", g1)
+	}
+
+	// 4. Primary GPU selection
+	pIdle := selectPrimaryGPU([]GPUDevice{g0, g1})
+	if !pIdle.Available || pIdle.Vendor != "intel" || *pIdle.UsagePct != 18.2 {
+		t.Fatalf("sleeping dGPU should fall back to active iGPU, got %+v", pIdle)
+	}
+	g1Active := g1
+	g1Active.UsagePct = round1Ptr(42.0)
+	pGaming := selectPrimaryGPU([]GPUDevice{g0, g1Active})
+	if !pGaming.Available || pGaming.Vendor != "nvidia" || *pGaming.UsagePct != 42.0 {
+		t.Fatalf("active discrete >5%% should win primary GPU, got %+v", pGaming)
+	}
+	pEmpty := selectPrimaryGPU(nil)
+	if pEmpty.Available || pEmpty.Source != "none" {
+		t.Fatalf("empty gpus should yield available=false, got %+v", pEmpty)
+	}
+}
+
 func TestLockedJSONSchemaCompletenessAndSanitization(t *testing.T) {
 	// Deliberately inject NaN/Inf and nil slices to prove sanitizeSnapshot protects scriptc JSON.parse!
 	nan := math.NaN()
@@ -444,16 +507,19 @@ func TestLockedJSONSchemaCompletenessAndSanitization(t *testing.T) {
 		}
 	}
 
-	requireKeys(m, "root", []string{"v", "ts_ms", "local_time", "tz_label", "hostname", "boot_time", "uptime_sec", "ip", "cpu", "gpu", "mem", "net", "procs", "collect_ms"}, nil)
+	requireKeys(m, "root", []string{"v", "ts_ms", "local_time", "tz_label", "hostname", "boot_time", "uptime_sec", "ip", "cpu", "gpu", "gpus", "mem", "net", "procs", "collect_ms"}, nil)
 	requireKeys(m["ip"].(map[string]any), "ip", []string{"ipv4", "iface", "gateway"}, nil)
 	requireKeys(m["cpu"].(map[string]any), "cpu", []string{"model", "physical_cores", "p_cores", "e_cores", "logical_cores", "usage_pct", "freq_mhz", "cores_pct", "temp_c", "temp_source", "temp_note"}, map[string]bool{"temp_c": true})
 	requireKeys(m["gpu"].(map[string]any), "gpu", []string{"available", "name", "vendor", "source", "usage_pct", "temp_c", "vram_used_mb", "vram_total_mb", "power_w", "fan_pct"}, map[string]bool{"usage_pct": true, "temp_c": true, "vram_used_mb": true, "vram_total_mb": true, "power_w": true, "fan_pct": true})
 	requireKeys(m["mem"].(map[string]any), "mem", []string{"used_mb", "avail_mb", "total_mb", "pct", "commit_used_mb", "commit_limit_mb", "swap_used_mb", "swap_total_mb", "cache_mb", "proc_count", "thread_count", "handle_count"}, nil)
 	requireKeys(m["net"].(map[string]any), "net", []string{"iface", "link_mbps", "rx_bps", "tx_bps", "rx_total_bytes", "tx_total_bytes"}, nil)
 
-	// Verify cores_pct and procs are JSON arrays ([]), not null
+	// Verify cores_pct, gpus, and procs are JSON arrays ([]), not null
 	if _, ok := m["cpu"].(map[string]any)["cores_pct"].([]any); !ok {
 		t.Fatalf("cpu.cores_pct is not a JSON array")
+	}
+	if _, ok := m["gpus"].([]any); !ok {
+		t.Fatalf("gpus is not a JSON array")
 	}
 	if _, ok := m["procs"].([]any); !ok {
 		t.Fatalf("procs is not a JSON array")

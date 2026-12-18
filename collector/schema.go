@@ -17,10 +17,11 @@ type Snapshot struct {
 	Hostname  string     `json:"hostname"`
 	BootTime  string     `json:"boot_time"`
 	UptimeSec float64    `json:"uptime_sec"`
-	IP        IPInfo     `json:"ip"`
-	CPU       CPUInfo    `json:"cpu"`
-	GPU       GPUInfo    `json:"gpu"`
-	Mem       MemInfo    `json:"mem"`
+	IP        IPInfo      `json:"ip"`
+	CPU       CPUInfo     `json:"cpu"`
+	GPU       GPUInfo     `json:"gpu"`
+	GPUs      []GPUDevice `json:"gpus"`
+	Mem       MemInfo     `json:"mem"`
 	Net       NetInfo    `json:"net"`
 	Procs     []ProcInfo `json:"procs"`
 	CollectMs float64    `json:"collect_ms"`
@@ -55,6 +56,21 @@ type GPUInfo struct {
 	TempC       *float64 `json:"temp_c"`
 	VRAMUsedMB  *float64 `json:"vram_used_mb"`
 	VRAMTotalMB *float64 `json:"vram_total_mb"`
+	PowerW      *float64 `json:"power_w"`
+	FanPct      *float64 `json:"fan_pct"`
+}
+
+type GPUDevice struct {
+	Index       int      `json:"index"`
+	Name        string   `json:"name"`
+	Vendor      string   `json:"vendor"`
+	Kind        string   `json:"kind"`
+	Source      string   `json:"source"`
+	UsagePct    *float64 `json:"usage_pct"`
+	TempC       *float64 `json:"temp_c"`
+	VRAMUsedMB  *float64 `json:"vram_used_mb"`
+	VRAMTotalMB *float64 `json:"vram_total_mb"`
+	SharedVRAM  bool     `json:"shared_vram"`
 	PowerW      *float64 `json:"power_w"`
 	FanPct      *float64 `json:"fan_pct"`
 }
@@ -166,6 +182,28 @@ func sanitizeSnapshot(s *Snapshot) {
 	sanitizeOptFloat(&s.GPU.VRAMTotalMB, 0, 1e9)
 	sanitizeOptFloat(&s.GPU.PowerW, 0, 1e5)
 	sanitizeOptFloat(&s.GPU.FanPct, 0, 100)
+
+	if s.GPUs == nil {
+		s.GPUs = make([]GPUDevice, 0)
+	} else {
+		for i := range s.GPUs {
+			sanitizeOptFloat(&s.GPUs[i].UsagePct, 0, 100)
+			sanitizeOptFloat(&s.GPUs[i].TempC, -20, 150)
+			sanitizeOptFloat(&s.GPUs[i].VRAMUsedMB, 0, 1e9)
+			sanitizeOptFloat(&s.GPUs[i].VRAMTotalMB, 0, 1e9)
+			sanitizeOptFloat(&s.GPUs[i].PowerW, 0, 1e5)
+			sanitizeOptFloat(&s.GPUs[i].FanPct, 0, 100)
+			if s.GPUs[i].Kind == "" {
+				s.GPUs[i].Kind = "discrete"
+			}
+			if s.GPUs[i].Vendor == "" {
+				s.GPUs[i].Vendor = "unknown"
+			}
+			if s.GPUs[i].Source == "" {
+				s.GPUs[i].Source = "none"
+			}
+		}
+	}
 
 	s.Mem.UsedMB = round1(math.Max(0, finiteFloat(s.Mem.UsedMB)))
 	s.Mem.AvailMB = round1(math.Max(0, finiteFloat(s.Mem.AvailMB)))

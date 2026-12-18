@@ -31,6 +31,21 @@ export interface GpuInfo {
   fan_pct: number | null
 }
 
+export interface GpuDevice {
+  index: number
+  name: string
+  vendor: string
+  kind: string
+  source: string
+  usage_pct: number | null
+  temp_c: number | null
+  vram_used_mb: number | null
+  vram_total_mb: number | null
+  shared_vram: boolean
+  power_w: number | null
+  fan_pct: number | null
+}
+
 export interface MemInfo {
   used_mb: number
   avail_mb: number
@@ -77,6 +92,7 @@ export interface MetricsSnapshot {
   ip: IpInfo
   cpu: CpuInfo
   gpu: GpuInfo
+  gpus: GpuDevice[]
   mem: MemInfo
   net: NetInfo
   procs: ProcEntry[]
@@ -88,10 +104,12 @@ export type SortKey = "cpu" | "mem" | "pid" | "name"
 export type CollectorStatus = "live" | "starting" | "fallback"
 
 export const HISTORY = 256
+export const MAX_TRACKED_GPUS = 8
 
 export interface HistoryStore {
   cpu: Float32Array
   gpu: Float32Array
+  gpuSeries: Float32Array[]
   mem: Float32Array
   vramPct: Float32Array
   netRx: Float32Array
@@ -102,9 +120,14 @@ export interface HistoryStore {
 }
 
 export function createHistoryStore(): HistoryStore {
+  const gpuSeries: Float32Array[] = []
+  for (let i = 0; i < MAX_TRACKED_GPUS; i++) {
+    gpuSeries.push(new Float32Array(HISTORY))
+  }
   return {
     cpu: new Float32Array(HISTORY),
     gpu: new Float32Array(HISTORY),
+    gpuSeries,
     mem: new Float32Array(HISTORY),
     vramPct: new Float32Array(HISTORY),
     netRx: new Float32Array(HISTORY),
@@ -144,6 +167,11 @@ export function seedSnapshotHistory(history: HistoryStore, snap: MetricsSnapshot
   const tx = Math.max(0, snap.net.tx_bps)
   history.cpu.fill(cpu)
   history.gpu.fill(gpu)
+  for (let i = 0; i < MAX_TRACKED_GPUS; i++) {
+    const dev = i < snap.gpus.length ? snap.gpus[i] : undefined
+    const v = dev && dev.usage_pct !== null ? clamp(dev.usage_pct, 0, 100) : i === 0 ? gpu : 0
+    history.gpuSeries[i]?.fill(v)
+  }
   history.mem.fill(mem)
   history.vramPct.fill(vram)
   history.netRx.fill(rx)
@@ -159,6 +187,12 @@ export function pushSnapshotHistory(history: HistoryStore, snap: MetricsSnapshot
   pushFloat32(history.cpu, clamp(snap.cpu.usage_pct, 0, 100))
   const gpuPct = snap.gpu.available && snap.gpu.usage_pct !== null ? snap.gpu.usage_pct : 0
   pushFloat32(history.gpu, clamp(gpuPct, 0, 100))
+  for (let i = 0; i < MAX_TRACKED_GPUS; i++) {
+    const dev = i < snap.gpus.length ? snap.gpus[i] : undefined
+    const v = dev && dev.usage_pct !== null ? clamp(dev.usage_pct, 0, 100) : i === 0 ? gpuPct : 0
+    const buf = history.gpuSeries[i]
+    if (buf) pushFloat32(buf, clamp(v, 0, 100))
+  }
   pushFloat32(history.mem, clamp(snap.mem.pct, 0, 100))
   const vramPct =
     snap.gpu.available &&
@@ -180,4 +214,24 @@ export function pushSnapshotHistory(history: HistoryStore, snap: MetricsSnapshot
 export function clamp(value: number, low: number, high: number) {
   if (!Number.isFinite(value)) return low
   return value < low ? low : value > high ? high : value
+}
+
+export function getSelectedGpu(snap: MetricsSnapshot, selectedIdx: number): GpuDevice | null {
+  if (snap.gpus.length === 0) return null
+  const idx = selectedIdx >= 0 && selectedIdx < snap.gpus.length ? selectedIdx : 0
+  return snap.gpus[idx] ?? null
+}
+
+export function getGpuHistory(
+  history: HistoryStore,
+  snap: MetricsSnapshot,
+  selectedIdx: number,
+): Float32Array {
+  if (snap.gpus.length >= 2) {
+    const idx = selectedIdx >= 0 && selectedIdx < snap.gpus.length ? selectedIdx : 0
+    if (idx < history.gpuSeries.length) {
+      return history.gpuSeries[idx] ?? history.gpu
+    }
+  }
+  return history.gpu
 }

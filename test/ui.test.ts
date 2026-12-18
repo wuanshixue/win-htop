@@ -48,6 +48,22 @@ function sampleSnapshot(cpuTempC: number | null = null): MetricsSnapshot {
       power_w: 8.2,
       fan_pct: 34.0,
     },
+    gpus: [
+      {
+        index: 0,
+        name: "NVIDIA GeForce RTX 3050",
+        vendor: "nvidia",
+        kind: "discrete",
+        source: "nvml",
+        usage_pct: 27.0,
+        temp_c: 31.0,
+        vram_used_mb: 2150.4,
+        vram_total_mb: 6144.0,
+        shared_vram: false,
+        power_w: 8.2,
+        fan_pct: 34.0,
+      },
+    ],
     mem: {
       used_mb: 10844.6,
       avail_mb: 5352.8,
@@ -421,4 +437,97 @@ test("Top-left GitHub button renders cleanly at 160x45 and 80x24 and opens repo 
   assert.match(compactRow0, /win-htop\s+GH ↗/)
   assert.match(compactRow0, /1:Ov/)
   assert.match(compactRow0, /15:26:16/)
+})
+
+test("Dual-GPU laptop renders GPU 0 + GPU 1 across 160x45 and 80x24 and cycles with v", () => {
+  const snap = sampleSnapshot(48)
+  snap.gpus = [
+    {
+      index: 0,
+      name: "Intel(R) Iris(R) Xe Graphics",
+      vendor: "intel",
+      kind: "integrated",
+      source: "dxgi+pdh",
+      usage_pct: 18.2,
+      temp_c: null,
+      vram_used_mb: 1240.5,
+      vram_total_mb: 8192.0,
+      shared_vram: true,
+      power_w: null,
+      fan_pct: null,
+    },
+    {
+      index: 1,
+      name: "NVIDIA GeForce RTX 4060 Laptop GPU",
+      vendor: "nvidia",
+      kind: "discrete",
+      source: "nvml",
+      usage_pct: 42.0,
+      temp_c: 38.0,
+      vram_used_mb: 2048.0,
+      vram_total_mb: 8188.0,
+      shared_vram: false,
+      power_w: 15.2,
+      fan_pct: 25.0,
+    },
+  ]
+
+  // Verify backward-compatible parseSnapshotLine synthesizes gpus[] when omitted
+  const legacyObj = JSON.parse(JSON.stringify(snap))
+  delete legacyObj.gpus
+  const legacyParsed = parseSnapshotLine(JSON.stringify(legacyObj))
+  assert.ok(legacyParsed)
+  assert.equal(legacyParsed.gpus.length, 1)
+  assert.equal(legacyParsed.gpus[0]?.name, "NVIDIA GeForce RTX 3050")
+
+  const controller = createDashboardController({ initialSnapshot: snap })
+  controller.ingestSnapshot(snap, "live")
+
+  // Wide 160x45 Overview: shows GPU 0 iGPU KPI, G0/G1 summary, sidebar GPU 0 & GPU 1, footer v gpu
+  const wide = createTestApp({
+    columns: 160,
+    rows: 45,
+    colors: "truecolor",
+    view: controller.view,
+    keys: controller.onKey,
+  })
+  const wideOverview = wide.screen().join("\n")
+  assert.match(wideOverview, /GPU 0/)
+  assert.match(wideOverview, /iGPU/)
+  assert.match(wideOverview, /G0 18% · G1 42%/)
+  assert.match(wideOverview, /GPU 1/)
+  assert.match(wideOverview, /v gpu/)
+
+  // Press 'v' -> cycles to GPU 1 dGPU and updates KPI card + chart legend + toast
+  wide.press("v")
+  const afterV = wide.screen().join("\n")
+  assert.match(afterV, /GPU 1.dGPU/)
+  assert.match(afterV, /Selected GPU 1/)
+  assert.match(afterV, /●.GPU 1/)
+
+  // Wide Tab 3 (Cores & GPU): shows both GPU 0 (shared) and GPU 1 (thermal/power)
+  wide.press("3")
+  const wideCores = wide.screen().join("\n")
+  assert.match(wideCores, /2 GPUs · v cycle/)
+  assert.match(wideCores, /GPU 0 · iGPU/)
+  assert.match(wideCores, /GPU 1 · dGPU/)
+  assert.match(wideCores, /shared/)
+  assert.match(wideCores, /38°C/)
+
+  // Compact 80x24 Overview & Tab 3: renders both GPUs cleanly without overflow
+  controller.setTab("overview")
+  const compact = createTestApp({
+    columns: 80,
+    rows: 24,
+    colors: "truecolor",
+    view: controller.view,
+    keys: controller.onKey,
+  })
+  const compactOv = compact.screen().join("\n")
+  assert.match(compactOv, /G0 18% · G1 42%/)
+
+  compact.press("3")
+  const compactCores = compact.screen().join("\n")
+  assert.match(compactCores, /GPU 0 · iGPU/)
+  assert.match(compactCores, /GPU 1 · dGPU/)
 })

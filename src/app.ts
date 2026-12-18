@@ -94,6 +94,7 @@ export function createDashboardController(options: ControllerOptions = {}): Dash
   let collectorStatus: CollectorStatus = options.initialSnapshot ? "live" : "starting"
   let statusDetail = ""
   let activeTab: TabId = "overview"
+  let selectedGpuIndex = 0
   let paused = false
   let pendingKill: ProcEntry | null = null
   let toastText = ""
@@ -149,6 +150,11 @@ export function createDashboardController(options: ControllerOptions = {}): Dash
       return
     }
     snap = next
+    if (snap.gpus.length === 0) {
+      selectedGpuIndex = 0
+    } else if (selectedGpuIndex >= snap.gpus.length) {
+      selectedGpuIndex = 0
+    }
     if (!seededLive) {
       seededLive = true
       seedSnapshotHistory(history, next, TICK_MS)
@@ -333,10 +339,15 @@ export function createDashboardController(options: ControllerOptions = {}): Dash
       text(frame, 2, footer.y, truncate(msg, footer.columns - 4), look.bareAmber, footer)
       return
     }
+    const multiGpu = snap.gpus.length >= 2
     const hint =
       footer.columns >= 100
-        ? "1-3 tabs · ↑↓ select · s/c/m/p/n sort · / filter · x kill · g GitHub · Space pause · q quit"
-        : "1-3 tabs · ↑↓ · s sort · / filter · x kill · g GH · Space · q quit"
+        ? multiGpu
+          ? "1-3 tabs · ↑↓ select · s/c/m/p/n sort · / filter · x kill · v gpu · g GitHub · Space pause · q quit"
+          : "1-3 tabs · ↑↓ select · s/c/m/p/n sort · / filter · x kill · g GitHub · Space pause · q quit"
+        : multiGpu
+          ? "1-3 · ↑↓ · s sort · / filter · x kill · v gpu · g GH · q quit"
+          : "1-3 tabs · ↑↓ · s sort · / filter · x kill · g GH · Space · q quit"
     text(frame, 2, footer.y, truncate(hint, footer.columns - 4), look.bareFaint, footer)
   }
 
@@ -366,11 +377,23 @@ export function createDashboardController(options: ControllerOptions = {}): Dash
     }
 
     if (activeTab === "overview") {
-      renderOverview(frame, body, canvas, snap, history, phase, lastSortedProcs, procState, overviewState, look)
+      renderOverview(
+        frame,
+        body,
+        canvas,
+        snap,
+        history,
+        phase,
+        lastSortedProcs,
+        procState,
+        overviewState,
+        look,
+        selectedGpuIndex,
+      )
     } else if (activeTab === "processes") {
       renderProcessesTab(frame, body, canvas, snap, lastSortedProcs, procState, look)
     } else {
-      renderCoresGpuTab(frame, body, canvas, snap, look)
+      renderCoresGpuTab(frame, body, canvas, snap, look, selectedGpuIndex)
     }
 
     renderHeader(frame, header, look)
@@ -522,6 +545,14 @@ export function createDashboardController(options: ControllerOptions = {}): Dash
       }
       if (key.text === "g" || key.text === "G") {
         triggerOpenRepo()
+        return true
+      }
+      if ((key.text === "v" || key.text === "V") && snap.gpus.length >= 2) {
+        selectedGpuIndex = (selectedGpuIndex + 1) % snap.gpus.length
+        const g = snap.gpus[selectedGpuIndex]
+        if (g) {
+          showToast(`Selected GPU ${g.index} · ${shortenGpuName(g.name)}`, true, 2200)
+        }
         return true
       }
       if (key.text === "c") {

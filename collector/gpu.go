@@ -57,17 +57,24 @@ type dxgiAdapterStatic struct {
 	Available   bool
 	Name        string
 	Vendor      string
+	Kind        string
 	LUIDPrefix  string
 	VRAMTotalMB float64
 	SharedMB    float64
+	NVMLIdx     int
+}
+
+type nvmlDeviceEntry struct {
+	Handle uintptr
+	Name   string
+	Bound  bool
 }
 
 type gpuCollector struct {
-	// Tier 1: NVML
+	// Tier 1: NVML (multi-device)
 	nvmlReady bool
 	nvmlDLL   *syscall.LazyDLL
-	nvmlDev   uintptr
-	nvmlName  string
+	nvmlDevs  []nvmlDeviceEntry
 
 	pNvmlShutdown *syscall.LazyProc
 	pNvmlGetUtil  *syscall.LazyProc
@@ -77,8 +84,7 @@ type gpuCollector struct {
 	pNvmlGetFan   *syscall.LazyProc
 
 	// Tier 2: DXGI + PDH (+ optional AMD ADL2)
-	dxgiList    []dxgiAdapterStatic
-	dxgiPrimary int
+	dxgiList []dxgiAdapterStatic
 
 	// Optional AMD ADL2 temp
 	adlReady    bool
@@ -88,12 +94,64 @@ type gpuCollector struct {
 	pAdlODNTemp *syscall.LazyProc
 }
 
-func newGPUCollector() *gpuCollector {
-	g := &gpuCollector{dxgiPrimary: -1}
-	g.dxgiList, g.dxgiPrimary = probeDXGIAdapters()
-	if g.initNVML() {
-		return g
+func classifyGPUKind(vendor string, dedicatedMB float64) string {
+	if vendor == "intel" && dedicatedMB < 512.0 {
+		return "integrated"
 	}
+	if vendor == "amd" && dedicatedMB <= 1024.0 {
+		return "integrated"
+	}
+	if dedicatedMB < 256.0 {
+		return "integrated"
+	}
+	return "discrete"
+}
+
+func bindDXGINVML(dxgi []dxgiAdapterStatic, nvml []nvmlDeviceEntry) {
+	for i := range dxgi {
+		dxgi[i].NVMLIdx = -1
+	}
+	for j := range nvml {
+		nvml[j].Bound = false
+	}
+	// Pass 1: exact or substring name match for NVIDIA adapters
+	for i := range dxgi {
+		if dxgi[i].Vendor != "nvidia" {
+			continue
+		}
+		dn := strings.ToLower(dxgi[i].Name)
+		for j := range nvml {
+			if nvml[j].Bound {
+				continue
+			}
+			nn := strings.ToLower(nvml[j].Name)
+			if dn == nn || strings.Contains(dn, nn) || strings.Contains(nn, dn) {
+				dxgi[i].NVMLIdx = j
+				nvml[j].Bound = true
+				break
+			}
+		}
+	}
+	// Pass 2: assign remaining unbound NVML devices in order
+	for i := range dxgi {
+		if dxgi[i].Vendor != "nvidia" || dxgi[i].NVMLIdx >= 0 {
+			continue
+		}
+		for j := range nvml {
+			if !nvml[j].Bound {
+				dxgi[i].NVMLIdx = j
+				nvml[j].Bound = true
+				break
+			}
+		}
+	}
+}
+
+func newGPUCollector() *gpuCollector {
+	g := &gpuCollector{}
+	g.dxgiList = probeDXGIAdapters()
+	g.initNVML()
+	// Always init AMD ADL2 if any AMD adapter exists (including AMD iGPU + NVIDIA dGPU laptops).
 	for _, ad := range g.dxgiList {
 		if ad.Vendor == "amd" {
 			g.initADL2()
@@ -104,6 +162,14 @@ func newGPUCollector() *gpuCollector {
 }
 
 func (g *gpuCollector) NeedsPDHGPU() bool {
+	if len(g.dxgiList) > 1 {
+		return true
+	}
+	for _, ad := range g.dxgiList {
+		if ad.NVMLIdx < 0 {
+			return true
+		}
+	}
 	return !g.nvmlReady && len(g.dxgiList) > 0
 }
 
@@ -151,36 +217,42 @@ func (g *gpuCollector) initNVML() bool {
 		if pCnt.Find() == nil {
 			pCnt.Call(uintptr(unsafe.Pointer(&count)))
 		}
-		if count == 0 {
+		if count > 8 {
+			count = 8
+		}
+		var devs []nvmlDeviceEntry
+		for d := uint32(0); d < count; d++ {
+			var dev uintptr
+			if r, _, _ := pHnd.Call(uintptr(d), uintptr(unsafe.Pointer(&dev))); r != 0 || dev == 0 {
+				continue
+			}
+			name := "NVIDIA GPU"
+			if pName.Find() == nil {
+				var nb [96]byte
+				if r, _, _ := pName.Call(dev, uintptr(unsafe.Pointer(&nb[0])), uintptr(len(nb))); r == 0 {
+					if s := cStringBytes(nb[:]); s != "" {
+						name = s
+					}
+				}
+			}
+			devs = append(devs, nvmlDeviceEntry{Handle: dev, Name: name})
+		}
+		if len(devs) == 0 {
 			if pShut.Find() == nil {
 				pShut.Call()
 			}
 			return false
-		}
-		var dev uintptr
-		if r, _, _ := pHnd.Call(0, uintptr(unsafe.Pointer(&dev))); r != 0 || dev == 0 {
-			if pShut.Find() == nil {
-				pShut.Call()
-			}
-			return false
-		}
-		name := "NVIDIA GPU"
-		if pName.Find() == nil {
-			var nb [96]byte
-			if r, _, _ := pName.Call(dev, uintptr(unsafe.Pointer(&nb[0])), uintptr(len(nb))); r == 0 {
-				name = cStringBytes(nb[:])
-			}
 		}
 		g.nvmlReady = true
 		g.nvmlDLL = dll
-		g.nvmlDev = dev
-		g.nvmlName = name
+		g.nvmlDevs = devs
 		g.pNvmlShutdown = pShut
 		g.pNvmlGetUtil = dll.NewProc("nvmlDeviceGetUtilizationRates")
 		g.pNvmlGetMem = dll.NewProc("nvmlDeviceGetMemoryInfo")
 		g.pNvmlGetTemp = dll.NewProc("nvmlDeviceGetTemperature")
 		g.pNvmlGetPower = dll.NewProc("nvmlDeviceGetPowerUsage")
 		g.pNvmlGetFan = dll.NewProc("nvmlDeviceGetFanSpeed")
+		bindDXGINVML(g.dxgiList, g.nvmlDevs)
 		return true
 	}
 	return false
@@ -213,28 +285,27 @@ func comVTableFn(obj unsafe.Pointer, index uintptr) uintptr {
 	return *(*uintptr)(unsafe.Add(vtable, index*unsafe.Sizeof(uintptr(0))))
 }
 
-func probeDXGIAdapters() ([]dxgiAdapterStatic, int) {
+func probeDXGIAdapters() []dxgiAdapterStatic {
 	dll := syscall.NewLazyDLL("dxgi.dll")
 	if err := dll.Load(); err != nil {
-		return nil, -1
+		return nil
 	}
 	pCreate := dll.NewProc("CreateDXGIFactory1")
 	if pCreate.Find() != nil {
-		return nil, -1
+		return nil
 	}
 	var factory unsafe.Pointer
 	hr, _, _ := pCreate.Call(uintptr(unsafe.Pointer(&iidIDXGIFactory1)), uintptr(unsafe.Pointer(&factory)))
 	if hr != 0 || factory == nil {
-		return nil, -1
+		return nil
 	}
 	defer syscall.SyscallN(comVTableFn(factory, 2), uintptr(factory)) // IUnknown::Release
 
 	enumAdapters1 := comVTableFn(factory, 12)
 	var list []dxgiAdapterStatic
-	primaryIdx := -1
-	var bestVRAM uintptr
+	seenLUID := make(map[string]bool)
 
-	for idx := uintptr(0); idx < 16; idx++ {
+	for idx := uintptr(0); idx < 16 && len(list) < 8; idx++ {
 		var adapter unsafe.Pointer
 		r, _, _ := syscall.SyscallN(enumAdapters1, uintptr(factory), idx, uintptr(unsafe.Pointer(&adapter)))
 		if r != 0 || adapter == nil {
@@ -252,21 +323,31 @@ func probeDXGIAdapters() ([]dxgiAdapterStatic, int) {
 		if (desc.Flags & 2) != 0 {
 			continue
 		}
-		ad := dxgiAdapterStatic{
+		luid := fmt.Sprintf("luid_0x%08x_0x%08x", uint32(desc.AdapterLuid.HighPart), desc.AdapterLuid.LowPart)
+		if seenLUID[luid] {
+			continue
+		}
+		seenLUID[luid] = true
+
+		name := strings.TrimSpace(syscall.UTF16ToString(desc.Description[:]))
+		if name == "" {
+			name = "GPU"
+		}
+		vendor := vendorNameFromPCI(desc.VendorId)
+		dedMB := float64(desc.DedicatedVideoMemory) / mibBytes
+		shaMB := float64(desc.SharedSystemMemory) / mibBytes
+		list = append(list, dxgiAdapterStatic{
 			Available:   true,
-			Name:        strings.TrimSpace(syscall.UTF16ToString(desc.Description[:])),
-			Vendor:      vendorNameFromPCI(desc.VendorId),
-			LUIDPrefix:  fmt.Sprintf("luid_0x%08X_0x%08X", uint32(desc.AdapterLuid.HighPart), desc.AdapterLuid.LowPart),
-			VRAMTotalMB: float64(desc.DedicatedVideoMemory) / mibBytes,
-			SharedMB:    float64(desc.SharedSystemMemory) / mibBytes,
-		}
-		if primaryIdx < 0 || desc.DedicatedVideoMemory > bestVRAM {
-			bestVRAM = desc.DedicatedVideoMemory
-			primaryIdx = len(list)
-		}
-		list = append(list, ad)
+			Name:        name,
+			Vendor:      vendor,
+			Kind:        classifyGPUKind(vendor, dedMB),
+			LUIDPrefix:  luid,
+			VRAMTotalMB: dedMB,
+			SharedMB:    shaMB,
+			NVMLIdx:     -1,
+		})
 	}
-	return list, primaryIdx
+	return list
 }
 
 // initADL2 attempts optional read-only initialization of AMD atiadlxx.dll for GPU temperature.
@@ -321,130 +402,194 @@ func (g *gpuCollector) initADL2() {
 	g.pAdlODNTemp = pODNTemp
 }
 
-func (g *gpuCollector) Poll(pdh *pdhCollector, lhmGPUTemp *float64) GPUInfo {
-	if g.nvmlReady {
-		out := GPUInfo{
-			Available: true,
-			Name:      g.nvmlName,
-			Vendor:    "nvidia",
-			Source:    "nvml",
-		}
-		if g.pNvmlGetUtil.Find() == nil {
-			var u nvmlUtil
-			if r, _, _ := g.pNvmlGetUtil.Call(g.nvmlDev, uintptr(unsafe.Pointer(&u))); r == 0 {
-				out.UsagePct = round1Ptr(float64(u.Gpu))
-			}
-		}
-		if g.pNvmlGetMem.Find() == nil {
-			var m nvmlMem
-			if r, _, _ := g.pNvmlGetMem.Call(g.nvmlDev, uintptr(unsafe.Pointer(&m))); r == 0 {
-				out.VRAMUsedMB = round1Ptr(float64(m.Used) / mibBytes)
-				out.VRAMTotalMB = round1Ptr(float64(m.Total) / mibBytes)
-			}
-		}
-		if g.pNvmlGetTemp.Find() == nil {
-			var temp uint32
-			// NVML_TEMPERATURE_GPU = 0
-			if r, _, _ := g.pNvmlGetTemp.Call(g.nvmlDev, 0, uintptr(unsafe.Pointer(&temp))); r == 0 {
-				out.TempC = round1Ptr(float64(temp))
-			}
-		}
-		if g.pNvmlGetPower.Find() == nil {
-			var mw uint32
-			if r, _, _ := g.pNvmlGetPower.Call(g.nvmlDev, uintptr(unsafe.Pointer(&mw))); r == 0 && mw > 0 {
-				out.PowerW = round1Ptr(float64(mw) / 1000.0)
-			}
-		}
-		if g.pNvmlGetFan.Find() == nil {
-			var fan uint32
-			if r, _, _ := g.pNvmlGetFan.Call(g.nvmlDev, uintptr(unsafe.Pointer(&fan))); r == 0 && fan <= 100 {
-				out.FanPct = round1Ptr(float64(fan))
-			}
-		}
-		if out.UsagePct != nil || out.VRAMUsedMB != nil {
-			return out
-		}
-		// Sleeping Optimus dGPU returned nothing -> lazily enable PDH GPU fallback
-		if pdh != nil {
-			pdh.EnsureGPU()
+func (g *gpuCollector) pollNVMLDevice(dev uintptr, out *GPUDevice) bool {
+	gotAny := false
+	if g.pNvmlGetUtil.Find() == nil {
+		var u nvmlUtil
+		if r, _, _ := g.pNvmlGetUtil.Call(dev, uintptr(unsafe.Pointer(&u))); r == 0 {
+			out.UsagePct = round1Ptr(float64(u.Gpu))
+			gotAny = true
 		}
 	}
+	if g.pNvmlGetMem.Find() == nil {
+		var m nvmlMem
+		if r, _, _ := g.pNvmlGetMem.Call(dev, uintptr(unsafe.Pointer(&m))); r == 0 && m.Total > 0 {
+			out.VRAMUsedMB = round1Ptr(float64(m.Used) / mibBytes)
+			out.VRAMTotalMB = round1Ptr(float64(m.Total) / mibBytes)
+			gotAny = true
+		}
+	}
+	if g.pNvmlGetTemp.Find() == nil {
+		var temp uint32
+		if r, _, _ := g.pNvmlGetTemp.Call(dev, 0, uintptr(unsafe.Pointer(&temp))); r == 0 {
+			out.TempC = round1Ptr(float64(temp))
+		}
+	}
+	if g.pNvmlGetPower.Find() == nil {
+		var mw uint32
+		if r, _, _ := g.pNvmlGetPower.Call(dev, uintptr(unsafe.Pointer(&mw))); r == 0 && mw > 0 {
+			out.PowerW = round1Ptr(float64(mw) / 1000.0)
+		}
+	}
+	if g.pNvmlGetFan.Find() == nil {
+		var fan uint32
+		if r, _, _ := g.pNvmlGetFan.Call(dev, uintptr(unsafe.Pointer(&fan))); r == 0 && fan <= 100 {
+			out.FanPct = round1Ptr(float64(fan))
+		}
+	}
+	return gotAny
+}
 
-	if len(g.dxgiList) > 0 && g.dxgiPrimary >= 0 {
-		chosen := g.dxgiPrimary
-		utilPct, dedUsed, shaUsed := pdh.ReadGPUByLUID(g.dxgiList[chosen].LUIDPrefix)
-		if len(g.dxgiList) > 1 && (utilPct == nil || *utilPct < 0.5) {
-			bestU := -1.0
-			if utilPct != nil {
-				bestU = *utilPct
+func computePDHVRAM(ad dxgiAdapterStatic, dedUsed, shaUsed *float64, out *GPUDevice) {
+	isIGPU := ad.Kind == "integrated" || ad.VRAMTotalMB < 512.0
+	if isIGPU && (ad.SharedMB > 0 || shaUsed != nil) {
+		out.SharedVRAM = true
+		if tot := ad.VRAMTotalMB + ad.SharedMB; tot > 0 {
+			out.VRAMTotalMB = round1Ptr(tot)
+		}
+		if dedUsed != nil || shaUsed != nil {
+			sum := 0.0
+			if dedUsed != nil {
+				sum += *dedUsed
 			}
-			for i := range g.dxgiList {
-				if i == chosen {
+			if shaUsed != nil {
+				sum += *shaUsed
+			}
+			out.VRAMUsedMB = round1Ptr(sum)
+		}
+	} else {
+		out.SharedVRAM = false
+		if ad.VRAMTotalMB > 0 {
+			out.VRAMTotalMB = round1Ptr(ad.VRAMTotalMB)
+		}
+		out.VRAMUsedMB = dedUsed
+	}
+}
+
+func selectPrimaryGPU(gpus []GPUDevice) GPUInfo {
+	if len(gpus) == 0 {
+		return GPUInfo{
+			Available: false,
+			Name:      "N/A",
+			Vendor:    "unknown",
+			Source:    "none",
+		}
+	}
+	// Prefer discrete GPU if active > 5%, else highest usage_pct, else gpus[0].
+	pick := -1
+	bestDisc := 5.0
+	for i, d := range gpus {
+		if d.Kind == "discrete" && d.UsagePct != nil && *d.UsagePct > bestDisc {
+			bestDisc = *d.UsagePct
+			pick = i
+		}
+	}
+	if pick < 0 {
+		bestAny := 0.0
+		for i, d := range gpus {
+			if d.UsagePct != nil && *d.UsagePct > bestAny {
+				bestAny = *d.UsagePct
+				pick = i
+			}
+		}
+	}
+	if pick < 0 {
+		pick = 0
+	}
+	d := gpus[pick]
+	return GPUInfo{
+		Available:   true,
+		Name:        d.Name,
+		Vendor:      d.Vendor,
+		Source:      d.Source,
+		UsagePct:    d.UsagePct,
+		TempC:       d.TempC,
+		VRAMUsedMB:  d.VRAMUsedMB,
+		VRAMTotalMB: d.VRAMTotalMB,
+		PowerW:      d.PowerW,
+		FanPct:      d.FanPct,
+	}
+}
+
+func (g *gpuCollector) PollAll(pdh *pdhCollector, lhmGPUTemp *float64) ([]GPUDevice, GPUInfo) {
+	gpus := make([]GPUDevice, 0, len(g.dxgiList))
+
+	if len(g.dxgiList) > 0 {
+		usedLHM := false
+		usedADL := false
+		for i, ad := range g.dxgiList {
+			dev := GPUDevice{
+				Index:  i,
+				Name:   ad.Name,
+				Vendor: ad.Vendor,
+				Kind:   ad.Kind,
+			}
+
+			if ad.NVMLIdx >= 0 && ad.NVMLIdx < len(g.nvmlDevs) && g.nvmlReady {
+				dev.Source = "nvml"
+				dev.SharedVRAM = false
+				if g.pollNVMLDevice(g.nvmlDevs[ad.NVMLIdx].Handle, &dev) {
+					if dev.VRAMTotalMB == nil && ad.VRAMTotalMB > 0 {
+						dev.VRAMTotalMB = round1Ptr(ad.VRAMTotalMB)
+					}
+					gpus = append(gpus, dev)
 					continue
 				}
-				u2, d2, s2 := pdh.ReadGPUByLUID(g.dxgiList[i].LUIDPrefix)
-				if u2 != nil && *u2 > bestU+1.0 {
-					bestU = *u2
-					chosen = i
-					utilPct, dedUsed, shaUsed = u2, d2, s2
+				// Optimus sleeping dGPU in D3cold: lazily open PDH GPU and keep adapter in gpus[]
+				if pdh != nil {
+					pdh.EnsureGPU()
 				}
 			}
-		}
-		if utilPct == nil {
-			utilPct, _, _ = pdh.ReadGPUByLUID("")
-		}
 
-		ad := g.dxgiList[chosen]
-		var vramUsed, vramTot *float64
-		if ad.VRAMTotalMB >= 512.0 {
-			vramTot = round1Ptr(ad.VRAMTotalMB)
-			vramUsed = dedUsed
-		} else if ad.SharedMB > 0 && (shaUsed != nil || ad.VRAMTotalMB < 16.0) {
-			vramTot = round1Ptr(ad.VRAMTotalMB + ad.SharedMB)
-			if dedUsed != nil || shaUsed != nil {
-				sum := 0.0
-				if dedUsed != nil {
-					sum += *dedUsed
+			utilPct, dedUsed, shaUsed := pdh.ReadGPUByLUID(ad.LUIDPrefix)
+			if utilPct == nil && pdh != nil && pdh.includeGPU && pdh.collectedCount >= 2 {
+				if len(g.dxgiList) == 1 {
+					utilPct, _, _ = pdh.ReadGPUByLUID("")
+				} else {
+					utilPct = round1Ptr(0.0)
 				}
-				if shaUsed != nil {
-					sum += *shaUsed
-				}
-				vramUsed = round1Ptr(sum)
 			}
-		} else if ad.VRAMTotalMB > 0 {
-			vramTot = round1Ptr(ad.VRAMTotalMB)
-			vramUsed = dedUsed
-		}
 
-		var tempC *float64
-		if g.adlReady && g.pAdlODNTemp != nil && ad.Vendor == "amd" {
-			var milliC int32
-			// ADL_OVERDRIVEN_TEMPERATURE_EDGE = 1
-			if r, _, _ := g.pAdlODNTemp.Call(g.adlCtx, uintptr(g.adlAdapter), 1, uintptr(unsafe.Pointer(&milliC))); r == 0 && milliC > 0 && milliC < 150000 {
-				tempC = round1Ptr(float64(milliC) / 1000.0)
+			if ad.NVMLIdx >= 0 && utilPct == nil && dedUsed == nil {
+				dev.Source = "nvml"
+				dev.UsagePct = round1Ptr(0.0)
+				dev.SharedVRAM = false
+				if ad.VRAMTotalMB > 0 {
+					dev.VRAMTotalMB = round1Ptr(ad.VRAMTotalMB)
+				}
+			} else {
+				dev.Source = "dxgi+pdh"
+				dev.UsagePct = utilPct
+				computePDHVRAM(ad, dedUsed, shaUsed, &dev)
 			}
+
+			if dev.TempC == nil && g.adlReady && g.pAdlODNTemp != nil && !usedADL && ad.Vendor == "amd" {
+				var milliC int32
+				if r, _, _ := g.pAdlODNTemp.Call(g.adlCtx, uintptr(g.adlAdapter), 1, uintptr(unsafe.Pointer(&milliC))); r == 0 && milliC > 0 && milliC < 150000 {
+					dev.TempC = round1Ptr(float64(milliC) / 1000.0)
+					usedADL = true
+				}
+			}
+			if dev.TempC == nil && lhmGPUTemp != nil && !usedLHM {
+				dev.TempC = round1Ptr(*lhmGPUTemp)
+				usedLHM = true
+			}
+			gpus = append(gpus, dev)
 		}
-		if tempC == nil && lhmGPUTemp != nil {
-			tempC = round1Ptr(*lhmGPUTemp)
-		}
-		return GPUInfo{
-			Available:   true,
-			Name:        ad.Name,
-			Vendor:      ad.Vendor,
-			Source:      "dxgi+pdh",
-			UsagePct:    utilPct,
-			TempC:       tempC,
-			VRAMUsedMB:  vramUsed,
-			VRAMTotalMB: vramTot,
-			PowerW:      nil,
-			FanPct:      nil,
+	} else if g.nvmlReady && len(g.nvmlDevs) > 0 {
+		for i, nd := range g.nvmlDevs {
+			dev := GPUDevice{
+				Index:      i,
+				Name:       nd.Name,
+				Vendor:     "nvidia",
+				Kind:       "discrete",
+				Source:     "nvml",
+				SharedVRAM: false,
+			}
+			g.pollNVMLDevice(nd.Handle, &dev)
+			gpus = append(gpus, dev)
 		}
 	}
 
-	return GPUInfo{
-		Available: false,
-		Name:      "N/A",
-		Vendor:    "unknown",
-		Source:    "none",
-	}
+	return gpus, selectPrimaryGPU(gpus)
 }

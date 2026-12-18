@@ -3,7 +3,7 @@ import { existsSync } from "node:fs"
 import { cpus, freemem, hostname, networkInterfaces, totalmem, uptime } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { formatLocalDateTime, formatTzLabel } from "./format.ts"
-import { clamp, type CollectorStatus, type MetricsSnapshot } from "./types.ts"
+import { clamp, type CollectorStatus, type GpuDevice, type MetricsSnapshot } from "./types.ts"
 
 interface CpuTickPair {
   idle: number
@@ -129,6 +129,7 @@ export function createInitialSnapshot(note = "Starting telemetry collector..."):
       power_w: null,
       fan_pct: null,
     },
+    gpus: [],
     mem: {
       used_mb: usedMb,
       avail_mb: availMb,
@@ -223,6 +224,43 @@ export function parseSnapshotLine(line: string): MetricsSnapshot | null {
     raw.gpu.vram_total_mb = nullableFinite(raw.gpu.vram_total_mb)
     raw.gpu.power_w = nullableFinite(raw.gpu.power_w)
     raw.gpu.fan_pct = nullableFinite(raw.gpu.fan_pct)
+    const gpus: GpuDevice[] = []
+    if (Array.isArray(raw.gpus)) {
+      for (let i = 0; i < raw.gpus.length; i++) {
+        const g = raw.gpus[i]
+        if (!g) continue
+        gpus.push({
+          index: Number.isFinite(g.index) ? Math.max(0, Math.floor(g.index)) : i,
+          name: typeof g.name === "string" && g.name.length > 0 ? g.name : `GPU ${i}`,
+          vendor: typeof g.vendor === "string" ? g.vendor : "unknown",
+          kind: typeof g.kind === "string" ? g.kind : "discrete",
+          source: typeof g.source === "string" ? g.source : "dxgi+pdh",
+          usage_pct: g.usage_pct !== null && Number.isFinite(g.usage_pct) ? clamp(g.usage_pct, 0, 100) : null,
+          temp_c: nullableFinite(g.temp_c),
+          vram_used_mb: nullableFinite(g.vram_used_mb),
+          vram_total_mb: nullableFinite(g.vram_total_mb),
+          shared_vram: Boolean(g.shared_vram),
+          power_w: nullableFinite(g.power_w),
+          fan_pct: nullableFinite(g.fan_pct),
+        })
+      }
+    } else if (raw.gpu.available) {
+      gpus.push({
+        index: 0,
+        name: raw.gpu.name,
+        vendor: raw.gpu.vendor,
+        kind: "discrete",
+        source: raw.gpu.source,
+        usage_pct: raw.gpu.usage_pct,
+        temp_c: raw.gpu.temp_c,
+        vram_used_mb: raw.gpu.vram_used_mb,
+        vram_total_mb: raw.gpu.vram_total_mb,
+        shared_vram: false,
+        power_w: raw.gpu.power_w,
+        fan_pct: raw.gpu.fan_pct,
+      })
+    }
+    raw.gpus = gpus
     raw.mem.pct = clamp(raw.mem.pct, 0, 100)
     raw.net.rx_bps = Math.max(0, finiteOr(raw.net.rx_bps, 0))
     raw.net.tx_bps = Math.max(0, finiteOr(raw.net.tx_bps, 0))

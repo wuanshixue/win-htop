@@ -188,8 +188,8 @@ func (c *metricsCollector) CollectSnapshot() Snapshot {
 	// 7. CPU Temp (4-tier fallback) + optional LHM GPU temp
 	cpuTempRes, lhmGPUTemp := c.cpuTemp.Poll(c.pdh, hasHWMonProc, now)
 
-	// 8. GPU (NVML Tier 1 -> DXGI+PDH Tier 2)
-	gpuInfo := c.gpu.Poll(c.pdh, lhmGPUTemp)
+	// 8. Multi-GPU (gpus[] + backward-compatible primary gpu)
+	gpus, gpuInfo := c.gpu.PollAll(c.pdh, lhmGPUTemp)
 
 	c.prevTick = now
 	collectMs := float64(time.Since(t0).Microseconds()) / 1000.0
@@ -217,6 +217,7 @@ func (c *metricsCollector) CollectSnapshot() Snapshot {
 			TempNote:      cpuTempRes.Note,
 		},
 		GPU:       gpuInfo,
+		GPUs:      gpus,
 		Mem:       memInfo,
 		Net:       netInfo,
 		Procs:     procs,

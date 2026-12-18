@@ -7,7 +7,7 @@ Real-time Windows system performance monitor built with [`vercel-labs/tui`](http
 - **Vercel/Linear dark observability aesthetic**: Pure `#000000` canvas, `#0a0a0a` cut-corner borderless panels, half-block (`▀`) 2× pixel framebuffer with 4×4 Bayer ordered dithering, eighth-cell (`▁▂▃▄▅▆▇█`) anti-aliased area curves, 3×5 pixel KPI digits, 1px gradient bars, live animated Network I/O comet strip, and interactive mouse crosshair + floating tooltip.
 - **All 12 live Windows telemetry metrics** (embedded directly in `dist\win-htop.exe` via zero-dependency Win32 C FFI — no external sidecar required):
   1. **CPU usage**: Overall % + per-logical-core % (`NtQuerySystemInformation`), model, P/E topology, live Turbo MHz.
-  2. **GPU usage**: Core utilization % + GPU model name (`nvml.dll` for NVIDIA; DXGI + PDH fallback for AMD/Intel).
+  2. **GPU usage (Multi-GPU `GPU 0` / `GPU 1`)**: Core utilization % + GPU model name for all hardware adapters (`nvml.dll` for NVIDIA; `DXGI + PDH` for Intel Iris Xe/UHD/Arc and AMD Radeon, including dual-GPU Optimus laptops with integrated + discrete GPUs). Press `v` to cycle the active GPU on multi-GPU systems.
   3. **CPU temperature**: 5-tier sensor chain (**Tier 0: direct Intel DTS / AMD Ryzen Tctl via official Microsoft-signed [PawnIO](https://pawnio.eu/)** — zero background apps required when PawnIO is installed → Tier 1: HWiNFO / CoreTemp / Afterburner / AIDA64 shared memory → Tier 2: LibreHardwareMonitor / OpenHardwareMonitor HTTP → Tier 3: PDH ACPI with static-stub detection → honest `N/A`, never faking a frozen BIOS dummy reading).
   4. **GPU temperature**: Live °C (+ power draw W and fan %) via NVML / vendor fallback.
   5. **VRAM usage**: Used / Total GiB & MiB.
@@ -54,6 +54,7 @@ node src/index.ts
 | `c` / `m` / `p` / `n` | Sort directly by CPU / Memory / PID / Name |
 | `/` | Filter processes by name or PID (`Enter` apply, `Esc` clear) |
 | `x` or `F9` | Terminate selected process (prompts `[y/N]` confirmation) |
+| `v` | Cycle active GPU (`GPU 0` / `GPU 1`) on multi-GPU laptops & desktops |
 | `g` or click `GitHub ↗` pill | Open the GitHub repository (`github.com/wuanshixue/win-htop`) in default browser |
 | `Space` | Pause / resume live telemetry updates |
 | `q` or `Ctrl+C` | Quit cleanly |

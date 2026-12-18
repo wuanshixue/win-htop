@@ -1340,10 +1340,18 @@ typedef struct {
   int available;
   char name[160];
   char vendor[16];
+  char kind[16];
   char luid_lower[48];
   double dedicated_mb;
   double shared_mb;
+  int nvml_idx;
 } wm_dxgi_adapter;
+
+typedef struct {
+  void *handle;
+  char name[128];
+  int bound;
+} wm_nvml_dev;
 
 typedef struct {
   uint32_t pid;
@@ -1402,10 +1410,10 @@ typedef struct {
   PFN_PdhGetFormattedCounterArrayW pPdhGetFormattedCounterArrayW;
   PFN_PdhCloseQuery pPdhCloseQuery;
 
-  /* NVML */
+  /* NVML (multi-device) */
   int nvml_ready;
-  void *nvml_dev;
-  char nvml_name[128];
+  wm_nvml_dev nvml_devs[8];
+  int nvml_count;
   PFN_nvmlShutdown pNvmlShutdown;
   PFN_nvmlDeviceGetUtilizationRates pNvmlGetUtil;
   PFN_nvmlDeviceGetMemoryInfo pNvmlGetMem;
@@ -1413,10 +1421,9 @@ typedef struct {
   PFN_nvmlDeviceGetPowerUsage pNvmlGetPower;
   PFN_nvmlDeviceGetFanSpeed pNvmlGetFan;
 
-  /* DXGI */
+  /* DXGI (all hardware adapters in Task Manager order) */
   wm_dxgi_adapter dxgi_list[8];
   int dxgi_count;
-  int dxgi_primary;
 
   /* AMD ADL2 */
   int adl_ready;
@@ -1606,9 +1613,46 @@ static const char *wm_vendor_from_pci(uint32_t vid) {
   }
 }
 
+static const char *wm_classify_gpu_kind(const char *vendor, double dedicated_mb) {
+  if (vendor && strcmp(vendor, "intel") == 0 && dedicated_mb < 512.0) return "integrated";
+  if (vendor && strcmp(vendor, "amd") == 0 && dedicated_mb <= 1024.0) return "integrated";
+  if (dedicated_mb < 256.0) return "integrated";
+  return "discrete";
+}
+
+static void wm_bind_dxgi_nvml(wm_dxgi_adapter *dxgi, int ndxgi, wm_nvml_dev *nvml, int nnvml) {
+  for (int i = 0; i < ndxgi; i++) dxgi[i].nvml_idx = -1;
+  for (int j = 0; j < nnvml; j++) nvml[j].bound = 0;
+
+  /* Pass 1: exact or substring name match for NVIDIA adapters */
+  for (int i = 0; i < ndxgi; i++) {
+    if (strcmp(dxgi[i].vendor, "nvidia") != 0) continue;
+    for (int j = 0; j < nnvml; j++) {
+      if (nvml[j].bound) continue;
+      if (wm_strcasecmp_ascii(dxgi[i].name, nvml[j].name) == 0 ||
+          wm_strcasestr_ascii(dxgi[i].name, nvml[j].name) ||
+          wm_strcasestr_ascii(nvml[j].name, dxgi[i].name)) {
+        dxgi[i].nvml_idx = j;
+        nvml[j].bound = 1;
+        break;
+      }
+    }
+  }
+  /* Pass 2: assign remaining unbound NVML devices to remaining NVIDIA DXGI adapters in order */
+  for (int i = 0; i < ndxgi; i++) {
+    if (strcmp(dxgi[i].vendor, "nvidia") != 0 || dxgi[i].nvml_idx >= 0) continue;
+    for (int j = 0; j < nnvml; j++) {
+      if (!nvml[j].bound) {
+        dxgi[i].nvml_idx = j;
+        nvml[j].bound = 1;
+        break;
+      }
+    }
+  }
+}
+
 static void wm_ctx_init_dxgi(wm_ctx *c) {
   c->dxgi_count = 0;
-  c->dxgi_primary = -1;
   c->hDxgi = LoadLibraryA("dxgi.dll");
   if (!c->hDxgi) return;
   PFN_CreateDXGIFactory1 pCreate = (PFN_CreateDXGIFactory1)(void *)GetProcAddress(c->hDxgi, "CreateDXGIFactory1");
@@ -1620,7 +1664,6 @@ static void wm_ctx_init_dxgi(wm_ctx *c) {
   PFN_IUnknown_Release fRel = (PFN_IUnknown_Release)fvt[2];
   PFN_IDXGIFactory1_EnumAdapters1 fEnum = (PFN_IDXGIFactory1_EnumAdapters1)fvt[12];
 
-  double best_vram = -1.0;
   for (UINT i = 0; i < 16 && c->dxgi_count < 8; i++) {
     void *adapter = NULL;
     if (FAILED(fEnum(factory, i, &adapter)) || !adapter) break;
@@ -1635,28 +1678,37 @@ static void wm_ctx_init_dxgi(wm_ctx *c) {
     /* Skip DXGI_ADAPTER_FLAG_SOFTWARE (2), e.g. Microsoft Basic Render Driver */
     if ((desc.Flags & 2u) != 0u) continue;
 
+    char luid[48];
+    snprintf(luid, sizeof(luid), "luid_0x%08x_0x%08x",
+             (unsigned int)(uint32_t)desc.AdapterLuid.HighPart, (unsigned int)desc.AdapterLuid.LowPart);
+    int dup = 0;
+    for (int k = 0; k < c->dxgi_count; k++) {
+      if (strcmp(c->dxgi_list[k].luid_lower, luid) == 0) {
+        dup = 1;
+        break;
+      }
+    }
+    if (dup) continue;
+
     wm_dxgi_adapter *ad = &c->dxgi_list[c->dxgi_count];
     memset(ad, 0, sizeof(*ad));
     ad->available = 1;
+    ad->nvml_idx = -1;
     wm_wide_to_utf8(desc.Description, -1, ad->name, sizeof(ad->name));
     wm_trim_inplace(ad->name);
     if (ad->name[0] == '\0') strcpy(ad->name, "GPU");
     strncpy(ad->vendor, wm_vendor_from_pci(desc.VendorId), sizeof(ad->vendor) - 1);
-    snprintf(ad->luid_lower, sizeof(ad->luid_lower), "luid_0x%08x_0x%08x",
-             (unsigned int)(uint32_t)desc.AdapterLuid.HighPart, (unsigned int)desc.AdapterLuid.LowPart);
+    strcpy(ad->luid_lower, luid);
     ad->dedicated_mb = (double)desc.DedicatedVideoMemory / WM_MIB;
     ad->shared_mb = (double)desc.SharedSystemMemory / WM_MIB;
-
-    if (c->dxgi_primary < 0 || ad->dedicated_mb > best_vram) {
-      best_vram = ad->dedicated_mb;
-      c->dxgi_primary = c->dxgi_count;
-    }
+    strncpy(ad->kind, wm_classify_gpu_kind(ad->vendor, ad->dedicated_mb), sizeof(ad->kind) - 1);
     c->dxgi_count++;
   }
   fRel(factory);
 }
 
 static void wm_ctx_init_nvml(wm_ctx *c) {
+  c->nvml_count = 0;
   char dis[16];
   DWORD dn = GetEnvironmentVariableA("WIN_HTOP_DISABLE_NVML", dis, sizeof(dis));
   if (dn > 0 && dis[0] == '1') {
@@ -1692,30 +1744,37 @@ static void wm_ctx_init_nvml(wm_ctx *c) {
     }
     uint32_t cnt = 0;
     if (pCnt) pCnt(&cnt);
-    void *dev = NULL;
-    if (cnt == 0 || pHnd(0, &dev) != 0 || !dev) {
+    if (cnt > 8u) cnt = 8u;
+    for (uint32_t d = 0; d < cnt; d++) {
+      void *dev = NULL;
+      if (pHnd(d, &dev) != 0 || !dev) continue;
+      wm_nvml_dev *nd = &c->nvml_devs[c->nvml_count++];
+      memset(nd, 0, sizeof(*nd));
+      nd->handle = dev;
+      strcpy(nd->name, "NVIDIA GPU");
+      if (pName) {
+        char nb[96];
+        memset(nb, 0, sizeof(nb));
+        if (pName(dev, nb, sizeof(nb)) == 0 && nb[0]) {
+          strncpy(nd->name, nb, sizeof(nd->name) - 1);
+          wm_trim_inplace(nd->name);
+        }
+      }
+    }
+    if (c->nvml_count == 0) {
       if (pShut) pShut();
       FreeLibrary(h);
       return;
     }
-    strcpy(c->nvml_name, "NVIDIA GPU");
-    if (pName) {
-      char nb[96];
-      memset(nb, 0, sizeof(nb));
-      if (pName(dev, nb, sizeof(nb)) == 0 && nb[0]) {
-        strncpy(c->nvml_name, nb, sizeof(c->nvml_name) - 1);
-        wm_trim_inplace(c->nvml_name);
-      }
-    }
     c->hNvml = h;
     c->nvml_ready = 1;
-    c->nvml_dev = dev;
     c->pNvmlShutdown = pShut;
     c->pNvmlGetUtil = (PFN_nvmlDeviceGetUtilizationRates)(void *)GetProcAddress(h, "nvmlDeviceGetUtilizationRates");
     c->pNvmlGetMem = (PFN_nvmlDeviceGetMemoryInfo)(void *)GetProcAddress(h, "nvmlDeviceGetMemoryInfo");
     c->pNvmlGetTemp = (PFN_nvmlDeviceGetTemperature)(void *)GetProcAddress(h, "nvmlDeviceGetTemperature");
     c->pNvmlGetPower = (PFN_nvmlDeviceGetPowerUsage)(void *)GetProcAddress(h, "nvmlDeviceGetPowerUsage");
     c->pNvmlGetFan = (PFN_nvmlDeviceGetFanSpeed)(void *)GetProcAddress(h, "nvmlDeviceGetFanSpeed");
+    wm_bind_dxgi_nvml(c->dxgi_list, c->dxgi_count, c->nvml_devs, c->nvml_count);
     return;
   }
 }
@@ -1921,12 +1980,20 @@ static void wm_ctx_ensure_pdh_gpu(wm_ctx *c) {
   c->pdh_gpu_added = 1;
 }
 
+static int wm_ctx_needs_pdh_gpu(const wm_ctx *c) {
+  if (c->dxgi_count > 1) return 1;
+  for (int i = 0; i < c->dxgi_count; i++) {
+    if (c->dxgi_list[i].nvml_idx < 0) return 1;
+  }
+  return (!c->nvml_ready && c->dxgi_count > 0);
+}
+
 static void wm_ctx_init_pdh(wm_ctx *c) {
   if (!c->pPdhOpenQueryW || !c->pPdhCollectQueryData) return;
   if (c->pPdhOpenQueryW(NULL, 0, &c->hPdhMain) == 0 && c->hPdhMain) {
     c->hPdhCPUPerf = wm_pdh_add(c, c->hPdhMain, L"\\Processor Information(_Total)\\% Processor Performance");
     c->hPdhPagefile = wm_pdh_add(c, c->hPdhMain, L"\\Paging File(_Total)\\% Usage");
-    if (!c->nvml_ready && c->dxgi_count > 0) {
+    if (wm_ctx_needs_pdh_gpu(c)) {
       wm_ctx_ensure_pdh_gpu(c);
     }
   }
@@ -2665,7 +2732,7 @@ static wm_temp_res wm_poll_cpu_temp(wm_ctx *c, int has_hwmon_proc, ULONGLONG now
   return res;
 }
 
-/* --- Multi-Vendor GPU Poll (NVML -> DXGI + PDH Engine + Dedicated/Shared VRAM + ADL2/LHM) --- */
+/* --- Multi-GPU Poll (All DXGI Hardware Adapters: NVML + Per-LUID PDH + Shared VRAM + ADL2/LHM) --- */
 
 typedef struct {
   int available;
@@ -2679,6 +2746,90 @@ typedef struct {
   int has_power; double power_w;
   int has_fan; double fan_pct;
 } wm_gpu_info;
+
+typedef struct {
+  int index;
+  char name[160];
+  char vendor[16];
+  char kind[16];
+  char source[16];
+  int has_util; double util_pct;
+  int has_temp; double temp_c;
+  int has_vram_used; double vram_used_mb;
+  int has_vram_tot; double vram_tot_mb;
+  int shared_vram;
+  int has_power; double power_w;
+  int has_fan; double fan_pct;
+} wm_gpu_device;
+
+static void wm_select_primary_gpu(const wm_gpu_device *gpus, int n, wm_gpu_info *out) {
+  memset(out, 0, sizeof(*out));
+  if (!gpus || n <= 0) {
+    out->available = 0;
+    strcpy(out->name, "N/A");
+    strcpy(out->vendor, "unknown");
+    strcpy(out->source, "none");
+    return;
+  }
+  /* Prefer discrete GPU if active > 5%, else highest usage_pct, else gpus[0]. */
+  int pick = -1;
+  double best_disc = 5.0;
+  for (int i = 0; i < n; i++) {
+    if (strcmp(gpus[i].kind, "discrete") == 0 && gpus[i].has_util && gpus[i].util_pct > best_disc) {
+      best_disc = gpus[i].util_pct;
+      pick = i;
+    }
+  }
+  if (pick < 0) {
+    double best_any = 0.0;
+    for (int i = 0; i < n; i++) {
+      if (gpus[i].has_util && gpus[i].util_pct > best_any) {
+        best_any = gpus[i].util_pct;
+        pick = i;
+      }
+    }
+  }
+  if (pick < 0) pick = 0;
+
+  const wm_gpu_device *g = &gpus[pick];
+  out->available = 1;
+  strncpy(out->name, g->name, sizeof(out->name) - 1);
+  strncpy(out->vendor, g->vendor, sizeof(out->vendor) - 1);
+  strncpy(out->source, g->source, sizeof(out->source) - 1);
+  out->has_util = g->has_util; out->util_pct = g->util_pct;
+  out->has_temp = g->has_temp; out->temp_c = g->temp_c;
+  out->has_vram_used = g->has_vram_used; out->vram_used_mb = g->vram_used_mb;
+  out->has_vram_tot = g->has_vram_tot; out->vram_tot_mb = g->vram_tot_mb;
+  out->has_power = g->has_power; out->power_w = g->power_w;
+  out->has_fan = g->has_fan; out->fan_pct = g->fan_pct;
+}
+
+static void wm_compute_pdh_vram(const wm_dxgi_adapter *ad, int has_ded, double ded_used,
+                                int has_sha, double sha_used, wm_gpu_device *g) {
+  int is_igpu = (strcmp(ad->kind, "integrated") == 0) || (ad->dedicated_mb < 512.0);
+  if (is_igpu && (ad->shared_mb > 0.0 || has_sha)) {
+    g->shared_vram = 1;
+    double tot = ad->dedicated_mb + ad->shared_mb;
+    if (tot > 0.0) {
+      g->has_vram_tot = 1;
+      g->vram_tot_mb = tot;
+    }
+    if (has_ded || has_sha) {
+      g->has_vram_used = 1;
+      g->vram_used_mb = (has_ded ? ded_used : 0.0) + (has_sha ? sha_used : 0.0);
+    }
+  } else {
+    g->shared_vram = 0;
+    if (ad->dedicated_mb > 0.0) {
+      g->has_vram_tot = 1;
+      g->vram_tot_mb = ad->dedicated_mb;
+    }
+    if (has_ded) {
+      g->has_vram_used = 1;
+      g->vram_used_mb = ded_used;
+    }
+  }
+}
 
 static int wm_pdh_gpu_util_for_luid(const wm_pdh_item *engs, int neng, const char *luid_filter, double *util_out) {
   typedef struct { char key[48]; double sum; } eng_acc;
@@ -2725,68 +2876,56 @@ static int wm_pdh_gpu_mem_for_luid(const wm_pdh_item *items, int n, const char *
   return 0;
 }
 
-static wm_gpu_info wm_poll_gpu(wm_ctx *c) {
-  wm_gpu_info out;
-  memset(&out, 0, sizeof(out));
-
-  /* Tier 1: NVIDIA NVML */
-  if (c->nvml_ready) {
-    out.available = 1;
-    strncpy(out.name, c->nvml_name, sizeof(out.name) - 1);
-    strcpy(out.vendor, "nvidia");
-    strcpy(out.source, "nvml");
-
-    if (c->pNvmlGetUtil) {
-      WM_NVML_UTIL u;
-      memset(&u, 0, sizeof(u));
-      if (c->pNvmlGetUtil(c->nvml_dev, &u) == 0) {
-        out.has_util = 1;
-        out.util_pct = (double)u.gpu;
-      }
+static int wm_poll_nvml_device(wm_ctx *c, void *dev, wm_gpu_device *g) {
+  int got_any = 0;
+  if (c->pNvmlGetUtil) {
+    WM_NVML_UTIL u;
+    memset(&u, 0, sizeof(u));
+    if (c->pNvmlGetUtil(dev, &u) == 0) {
+      g->has_util = 1;
+      g->util_pct = (double)u.gpu;
+      got_any = 1;
     }
-    if (c->pNvmlGetMem) {
-      WM_NVML_MEM m;
-      memset(&m, 0, sizeof(m));
-      if (c->pNvmlGetMem(c->nvml_dev, &m) == 0 && m.total > 0) {
-        out.has_vram_used = 1;
-        out.vram_used_mb = (double)m.used / WM_MIB;
-        out.has_vram_tot = 1;
-        out.vram_tot_mb = (double)m.total / WM_MIB;
-      }
-    }
-    if (c->pNvmlGetTemp) {
-      uint32_t t = 0;
-      if (c->pNvmlGetTemp(c->nvml_dev, 0, &t) == 0) {
-        out.has_temp = 1;
-        out.temp_c = (double)t;
-      }
-    }
-    if (c->pNvmlGetPower) {
-      uint32_t mw = 0;
-      if (c->pNvmlGetPower(c->nvml_dev, &mw) == 0 && mw > 0) {
-        out.has_power = 1;
-        out.power_w = (double)mw / 1000.0;
-      }
-    }
-    if (c->pNvmlGetFan) {
-      uint32_t fan = 0;
-      if (c->pNvmlGetFan(c->nvml_dev, &fan) == 0 && fan <= 100u) {
-        out.has_fan = 1;
-        out.fan_pct = (double)fan;
-      }
-    }
-    /* If NVML returned real telemetry, return it. If sleeping Optimus dGPU returned nothing, fall through to DXGI+PDH! */
-    if (out.has_util || out.has_vram_used) {
-      return out;
-    }
-    /* Ensure PDH GPU counters are enabled for next tick on Optimus laptops */
-    wm_ctx_ensure_pdh_gpu(c);
-    memset(&out, 0, sizeof(out));
   }
+  if (c->pNvmlGetMem) {
+    WM_NVML_MEM m;
+    memset(&m, 0, sizeof(m));
+    if (c->pNvmlGetMem(dev, &m) == 0 && m.total > 0) {
+      g->has_vram_used = 1;
+      g->vram_used_mb = (double)m.used / WM_MIB;
+      g->has_vram_tot = 1;
+      g->vram_tot_mb = (double)m.total / WM_MIB;
+      got_any = 1;
+    }
+  }
+  if (c->pNvmlGetTemp) {
+    uint32_t t = 0;
+    if (c->pNvmlGetTemp(dev, 0, &t) == 0) {
+      g->has_temp = 1;
+      g->temp_c = (double)t;
+    }
+  }
+  if (c->pNvmlGetPower) {
+    uint32_t mw = 0;
+    if (c->pNvmlGetPower(dev, &mw) == 0 && mw > 0) {
+      g->has_power = 1;
+      g->power_w = (double)mw / 1000.0;
+    }
+  }
+  if (c->pNvmlGetFan) {
+    uint32_t fan = 0;
+    if (c->pNvmlGetFan(dev, &fan) == 0 && fan <= 100u) {
+      g->has_fan = 1;
+      g->fan_pct = (double)fan;
+    }
+  }
+  return got_any;
+}
 
-  /* Tier 2: Universal WDDM (DXGI + PDH GPU Engine + Dedicated/Shared VRAM + optional ADL2 / LHM temp) */
-  if (c->dxgi_count > 0 && c->dxgi_primary >= 0) {
-    int chosen = c->dxgi_primary;
+static int wm_poll_gpus(wm_ctx *c, wm_gpu_device *gpus_out, int max_gpus, wm_gpu_info *primary_out) {
+  int ngpus = 0;
+
+  if (c->dxgi_count > 0) {
     wm_pdh_item *engs = NULL, *deds = NULL, *shas = NULL;
     int neng = 0, nded = 0, nsha = 0;
     if (c->pdh_gpu_added && c->pdh_main_count >= 2) {
@@ -2795,93 +2934,103 @@ static wm_gpu_info wm_poll_gpu(wm_ctx *c) {
       nsha = wm_pdh_read_array(c, c->hPdhGPUSha, &shas);
     }
 
-    double util = 0.0;
-    int has_util = 0;
-    if (neng > 0) {
-      has_util = wm_pdh_gpu_util_for_luid(engs, neng, c->dxgi_list[chosen].luid_lower, &util);
-      /* On hybrid dual-GPU laptops, if primary GPU is idle (0% or unmatched), check active iGPU/other adapter */
-      if (c->dxgi_count > 1 && (!has_util || util < 0.5)) {
-        double best_u = has_util ? util : -1.0;
-        for (int i = 0; i < c->dxgi_count; i++) {
-          if (i == chosen) continue;
-          double u2 = 0.0;
-          if (wm_pdh_gpu_util_for_luid(engs, neng, c->dxgi_list[i].luid_lower, &u2) && u2 > best_u + 1.0) {
-            best_u = u2;
-            chosen = i;
-            util = u2;
-            has_util = 1;
+    int used_lhm_gpu = 0;
+    int used_adl_gpu = 0;
+    for (int i = 0; i < c->dxgi_count && ngpus < max_gpus; i++) {
+      const wm_dxgi_adapter *ad = &c->dxgi_list[i];
+      wm_gpu_device *g = &gpus_out[ngpus++];
+      memset(g, 0, sizeof(*g));
+      g->index = i;
+      strncpy(g->name, ad->name, sizeof(g->name) - 1);
+      strncpy(g->vendor, ad->vendor, sizeof(g->vendor) - 1);
+      strncpy(g->kind, ad->kind, sizeof(g->kind) - 1);
+
+      int nvml_ok = 0;
+      if (ad->nvml_idx >= 0 && ad->nvml_idx < c->nvml_count && c->nvml_ready) {
+        strcpy(g->source, "nvml");
+        g->shared_vram = 0;
+        nvml_ok = wm_poll_nvml_device(c, c->nvml_devs[ad->nvml_idx].handle, g);
+        if (nvml_ok) {
+          if (!g->has_vram_tot && ad->dedicated_mb > 0.0) {
+            g->has_vram_tot = 1;
+            g->vram_tot_mb = ad->dedicated_mb;
           }
+          continue;
+        }
+        /* Optimus sleeping dGPU in D3cold: lazily open PDH GPU and keep adapter in gpus[] */
+        wm_ctx_ensure_pdh_gpu(c);
+      }
+
+      /* Non-NVIDIA adapter (Intel/AMD iGPU or dGPU) OR sleeping/disabled NVML fallback */
+      double util = 0.0;
+      int has_util = (neng > 0) && wm_pdh_gpu_util_for_luid(engs, neng, ad->luid_lower, &util);
+      if (!has_util && neng > 0) {
+        if (c->dxgi_count == 1) {
+          has_util = wm_pdh_gpu_util_for_luid(engs, neng, "", &util);
+        } else {
+          /* Idle adapter with zero active PDH engine instances on multi-GPU laptop -> 0.0% */
+          has_util = 1;
+          util = 0.0;
         }
       }
-      /* Fallback if LUID format differed completely: aggregate all non-zero PDH engines */
-      if (!has_util) {
-        has_util = wm_pdh_gpu_util_for_luid(engs, neng, "", &util);
+
+      double ded_used = 0.0, sha_used = 0.0;
+      int has_ded = (nded > 0) && wm_pdh_gpu_mem_for_luid(deds, nded, ad->luid_lower, &ded_used);
+      int has_sha = (nsha > 0) && wm_pdh_gpu_mem_for_luid(shas, nsha, ad->luid_lower, &sha_used);
+
+      if (ad->nvml_idx >= 0 && !has_util && !has_ded) {
+        /* Sleeping NVML dGPU before PDH has 2 samples: keep in gpus[] cleanly at 0% */
+        strcpy(g->source, "nvml");
+        g->has_util = 1;
+        g->util_pct = 0.0;
+        g->shared_vram = 0;
+        if (ad->dedicated_mb > 0.0) {
+          g->has_vram_tot = 1;
+          g->vram_tot_mb = ad->dedicated_mb;
+        }
+      } else {
+        strcpy(g->source, "dxgi+pdh");
+        if (has_util) {
+          g->has_util = 1;
+          g->util_pct = util;
+        }
+        wm_compute_pdh_vram(ad, has_ded, ded_used, has_sha, sha_used, g);
+      }
+
+      if (!g->has_temp && c->adl_ready && c->pAdlTemp && !used_adl_gpu && strcmp(ad->vendor, "amd") == 0) {
+        int milli_c = 0;
+        if (c->pAdlTemp(c->adl_ctx, c->adl_adapter, 1, &milli_c) == 0 && milli_c > 0 && milli_c < 150000) {
+          g->has_temp = 1;
+          g->temp_c = (double)milli_c / 1000.0;
+          used_adl_gpu = 1;
+        }
+      }
+      if (!g->has_temp && c->lhm_has_gpu && !used_lhm_gpu) {
+        g->has_temp = 1;
+        g->temp_c = c->lhm_gpu_c;
+        used_lhm_gpu = 1;
       }
     }
-
-    const wm_dxgi_adapter *ad = &c->dxgi_list[chosen];
-    out.available = 1;
-    strncpy(out.name, ad->name, sizeof(out.name) - 1);
-    strncpy(out.vendor, ad->vendor, sizeof(out.vendor) - 1);
-    strcpy(out.source, "dxgi+pdh");
-    if (has_util) {
-      out.has_util = 1;
-      out.util_pct = util;
-    }
-
-    double ded_used = 0.0, sha_used = 0.0;
-    int has_ded = (nded > 0) && wm_pdh_gpu_mem_for_luid(deds, nded, ad->luid_lower, &ded_used);
-    int has_sha = (nsha > 0) && wm_pdh_gpu_mem_for_luid(shas, nsha, ad->luid_lower, &sha_used);
-
-    /* Integrated laptop GPUs (Intel Iris Xe/UHD, AMD Radeon iGPU) often have <= 512 MB dedicated
-     * VRAM and use SharedSystemMemory for actual textures/buffers. Show real combined GPU memory! */
-    if (ad->dedicated_mb >= 512.0) {
-      out.has_vram_tot = 1;
-      out.vram_tot_mb = ad->dedicated_mb;
-      if (has_ded) {
-        out.has_vram_used = 1;
-        out.vram_used_mb = ded_used;
-      }
-    } else if (ad->shared_mb > 0.0 && (has_sha || ad->dedicated_mb < 16.0)) {
-      out.has_vram_tot = 1;
-      out.vram_tot_mb = ad->dedicated_mb + ad->shared_mb;
-      if (has_ded || has_sha) {
-        out.has_vram_used = 1;
-        out.vram_used_mb = (has_ded ? ded_used : 0.0) + (has_sha ? sha_used : 0.0);
-      }
-    } else if (ad->dedicated_mb > 0.0) {
-      out.has_vram_tot = 1;
-      out.vram_tot_mb = ad->dedicated_mb;
-      if (has_ded) {
-        out.has_vram_used = 1;
-        out.vram_used_mb = ded_used;
-      }
-    }
-
     free(engs);
     free(deds);
     free(shas);
-
-    /* AMD ADL2 temperature */
-    if (c->adl_ready && c->pAdlTemp && strcmp(ad->vendor, "amd") == 0) {
-      int milli_c = 0;
-      if (c->pAdlTemp(c->adl_ctx, c->adl_adapter, 1, &milli_c) == 0 && milli_c > 0 && milli_c < 150000) {
-        out.has_temp = 1;
-        out.temp_c = (double)milli_c / 1000.0;
-      }
+  } else if (c->nvml_ready && c->nvml_count > 0) {
+    /* Headless fallback when DXGI returned 0 adapters but NVML succeeded */
+    for (int i = 0; i < c->nvml_count && ngpus < max_gpus; i++) {
+      wm_gpu_device *g = &gpus_out[ngpus++];
+      memset(g, 0, sizeof(*g));
+      g->index = i;
+      strncpy(g->name, c->nvml_devs[i].name, sizeof(g->name) - 1);
+      strcpy(g->vendor, "nvidia");
+      strcpy(g->kind, "discrete");
+      strcpy(g->source, "nvml");
+      g->shared_vram = 0;
+      wm_poll_nvml_device(c, c->nvml_devs[i].handle, g);
     }
-    if (!out.has_temp && c->lhm_has_gpu) {
-      out.has_temp = 1;
-      out.temp_c = c->lhm_gpu_c;
-    }
-    return out;
   }
 
-  out.available = 0;
-  strcpy(out.name, "N/A");
-  strcpy(out.vendor, "unknown");
-  strcpy(out.source, "none");
-  return out;
+  wm_select_primary_gpu(gpus_out, ngpus, primary_out);
+  return ngpus;
 }
 
 static void wm_ctx_baseline(wm_ctx *c) {
@@ -3000,8 +3149,10 @@ static void wm_ctx_collect_json(wm_ctx *c, wm_jbuf *jb) {
   /* 7. CPU Temp */
   wm_temp_res cpu_temp = wm_poll_cpu_temp(c, has_hwmon, now_ms);
 
-  /* 8. GPU */
-  wm_gpu_info gpu = wm_poll_gpu(c);
+  /* 8. Multi-GPU (all DXGI/NVML adapters -> gpus[] + backward-compatible primary gpu) */
+  wm_gpu_device gpus[8];
+  wm_gpu_info gpu;
+  int ngpus = wm_poll_gpus(c, gpus, 8, &gpu);
 
   QueryPerformanceCounter(&t1);
   double collect_ms = (c->qpc_freq.QuadPart > 0)
@@ -3048,7 +3199,25 @@ static void wm_ctx_collect_json(wm_ctx *c, wm_jbuf *jb) {
   jb_lit(jb, ",\"power_w\":"); jb_opt_f1(jb, gpu.has_power, gpu.power_w, 0.0, 1e5);
   jb_lit(jb, ",\"fan_pct\":"); jb_opt_f1(jb, gpu.has_fan, gpu.fan_pct, 0.0, 100.0);
 
-  jb_lit(jb, "},\"mem\":{\"used_mb\":"); jb_f1(jb, mem.used_mb);
+  jb_lit(jb, "},\"gpus\":[");
+  for (int i = 0; i < ngpus; i++) {
+    const wm_gpu_device *g = &gpus[i];
+    if (i > 0) jb_char(jb, ',');
+    jb_lit(jb, "{\"index\":"); jb_i64(jb, g->index);
+    jb_lit(jb, ",\"name\":"); jb_str(jb, g->name[0] ? g->name : "GPU");
+    jb_lit(jb, ",\"vendor\":"); jb_str(jb, g->vendor[0] ? g->vendor : "unknown");
+    jb_lit(jb, ",\"kind\":"); jb_str(jb, g->kind[0] ? g->kind : "discrete");
+    jb_lit(jb, ",\"source\":"); jb_str(jb, g->source[0] ? g->source : "none");
+    jb_lit(jb, ",\"usage_pct\":"); jb_opt_f1(jb, g->has_util, g->util_pct, 0.0, 100.0);
+    jb_lit(jb, ",\"temp_c\":"); jb_opt_f1(jb, g->has_temp, g->temp_c, -20.0, 150.0);
+    jb_lit(jb, ",\"vram_used_mb\":"); jb_opt_f1(jb, g->has_vram_used, g->vram_used_mb, 0.0, 1e9);
+    jb_lit(jb, ",\"vram_total_mb\":"); jb_opt_f1(jb, g->has_vram_tot, g->vram_tot_mb, 0.0, 1e9);
+    jb_lit(jb, ",\"shared_vram\":"); jb_lit(jb, g->shared_vram ? "true" : "false");
+    jb_lit(jb, ",\"power_w\":"); jb_opt_f1(jb, g->has_power, g->power_w, 0.0, 1e5);
+    jb_lit(jb, ",\"fan_pct\":"); jb_opt_f1(jb, g->has_fan, g->fan_pct, 0.0, 100.0);
+    jb_char(jb, '}');
+  }
+  jb_lit(jb, "],\"mem\":{\"used_mb\":"); jb_f1(jb, mem.used_mb);
   jb_lit(jb, ",\"avail_mb\":"); jb_f1(jb, mem.avail_mb);
   jb_lit(jb, ",\"total_mb\":"); jb_f1(jb, mem.total_mb);
   jb_lit(jb, ",\"pct\":"); jb_f1(jb, mem.pct);
@@ -3170,7 +3339,7 @@ static DWORD WINAPI wm_thread_proc(LPVOID param) {
   wm_ctx_init_pawnio(c);
   wm_ctx_init_dxgi(c);
   wm_ctx_init_nvml(c);
-  if (!c->nvml_ready) wm_ctx_init_adl(c);
+  wm_ctx_init_adl(c); /* Always init ADL if any AMD GPU exists (incl. AMD iGPU + NVIDIA dGPU laptops) */
   wm_ctx_init_pdh(c);
   wm_ctx_baseline(c);
 

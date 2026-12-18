@@ -9,6 +9,7 @@ import {
   padStartWidth,
   rightX,
   shortenCpuModel,
+  shortenGpuName,
 } from "../format.ts"
 import {
   AMBER,
@@ -30,6 +31,7 @@ export function renderCoresGpuTab(
   canvas: PixelCanvas,
   snap: MetricsSnapshot,
   look: Inks,
+  selectedGpuIndex = 0,
 ) {
   const wide = body.columns >= 72
   const [coresRect, , lowerArea] = split(body, "rows", [-3, 1, -2])
@@ -73,28 +75,58 @@ export function renderCoresGpuTab(
   }
 
   // GPU card pixel bars
+  const multiGpu = snap.gpus.length >= 2
   if (gpuRect) {
     canvas.panel(gpuRect)
-    const barLeft = gpuRect.x + 12
-    const barW = gpuRect.columns - 31
     const maxY = gpuRect.y + gpuRect.rows - 1
-    if (barW >= 4 && snap.gpu.available) {
-      const util = snap.gpu.usage_pct !== null ? clamp(snap.gpu.usage_pct / 100, 0, 1) : 0
-      const vram =
-        snap.gpu.vram_used_mb !== null &&
-        snap.gpu.vram_total_mb !== null &&
-        snap.gpu.vram_total_mb > 0
-          ? clamp(snap.gpu.vram_used_mb / snap.gpu.vram_total_mb, 0, 1)
-          : 0
-      const temp = snap.gpu.temp_c !== null ? clamp(snap.gpu.temp_c / 100, 0, 1) : 0
-      const fan = snap.gpu.fan_pct !== null ? clamp(snap.gpu.fan_pct / 100, 0, 1) : 0
-      if (gpuRect.y + 3 < maxY) canvas.bar(barLeft, (gpuRect.y + 3) * 2 + 1, barW, util, TEAL)
-      if (gpuRect.y + 4 < maxY)
-        canvas.bar(barLeft, (gpuRect.y + 4) * 2 + 1, barW, vram, vram > 0.85 ? RED : vram > 0.7 ? AMBER : BLUE)
-      if (gpuRect.y + 5 < maxY && snap.gpu.temp_c !== null)
-        canvas.bar(barLeft, (gpuRect.y + 5) * 2 + 1, barW, temp, tempColor(snap.gpu.temp_c))
-      if (gpuRect.y + 6 < maxY && snap.gpu.fan_pct !== null)
-        canvas.bar(barLeft, (gpuRect.y + 6) * 2 + 1, barW, fan, GREEN)
+    if (multiGpu) {
+      const compactGpu = gpuRect.rows <= 9
+      const blockRows = compactGpu ? 2 : gpuRect.rows >= 12 ? 4 : 3
+      const barLeft = gpuRect.x + 10
+      const barW = gpuRect.columns - (compactGpu ? 30 : 34)
+      for (let gi = 0; gi < snap.gpus.length; gi++) {
+        const g = snap.gpus[gi]
+        if (!g) continue
+        const baseY = gpuRect.y + 2 + gi * blockRows
+        if (baseY >= maxY) break
+        const util = g.usage_pct !== null ? clamp(g.usage_pct / 100, 0, 1) : 0
+        const vram =
+          g.vram_used_mb !== null && g.vram_total_mb !== null && g.vram_total_mb > 0
+            ? clamp(g.vram_used_mb / g.vram_total_mb, 0, 1)
+            : 0
+        if (barW >= 4) {
+          if (compactGpu) {
+            if (baseY + 1 < maxY) {
+              canvas.bar(barLeft, (baseY + 1) * 2 + 1, barW, vram, vram > 0.85 ? RED : vram > 0.7 ? AMBER : BLUE)
+            }
+          } else {
+            if (baseY + 1 < maxY) canvas.bar(barLeft, (baseY + 1) * 2 + 1, barW, util, TEAL)
+            if (baseY + 2 < maxY)
+              canvas.bar(barLeft, (baseY + 2) * 2 + 1, barW, vram, vram > 0.85 ? RED : vram > 0.7 ? AMBER : BLUE)
+          }
+        }
+      }
+    } else {
+      const barLeft = gpuRect.x + 12
+      const barW = gpuRect.columns - 31
+      if (barW >= 4 && snap.gpu.available) {
+        const util = snap.gpu.usage_pct !== null ? clamp(snap.gpu.usage_pct / 100, 0, 1) : 0
+        const vram =
+          snap.gpu.vram_used_mb !== null &&
+          snap.gpu.vram_total_mb !== null &&
+          snap.gpu.vram_total_mb > 0
+            ? clamp(snap.gpu.vram_used_mb / snap.gpu.vram_total_mb, 0, 1)
+            : 0
+        const temp = snap.gpu.temp_c !== null ? clamp(snap.gpu.temp_c / 100, 0, 1) : 0
+        const fan = snap.gpu.fan_pct !== null ? clamp(snap.gpu.fan_pct / 100, 0, 1) : 0
+        if (gpuRect.y + 3 < maxY) canvas.bar(barLeft, (gpuRect.y + 3) * 2 + 1, barW, util, TEAL)
+        if (gpuRect.y + 4 < maxY)
+          canvas.bar(barLeft, (gpuRect.y + 4) * 2 + 1, barW, vram, vram > 0.85 ? RED : vram > 0.7 ? AMBER : BLUE)
+        if (gpuRect.y + 5 < maxY && snap.gpu.temp_c !== null)
+          canvas.bar(barLeft, (gpuRect.y + 5) * 2 + 1, barW, temp, tempColor(snap.gpu.temp_c))
+        if (gpuRect.y + 6 < maxY && snap.gpu.fan_pct !== null)
+          canvas.bar(barLeft, (gpuRect.y + 6) * 2 + 1, barW, fan, GREEN)
+      }
     }
   }
 
@@ -154,36 +186,103 @@ export function renderCoresGpuTab(
   if (gpuRect) {
     const r = gpuRect
     const maxY = r.y + r.rows - 1
-    const gTitleEnd = text(frame, r.x + 2, r.y + 1, "GPU Hardware", look.bold, r)
-    const srcTag = snap.gpu.available ? `${snap.gpu.vendor} · ${snap.gpu.source}` : "unavailable"
-    text(frame, rightX(r.x + r.columns, srcTag, 2), r.y + 1, srcTag, look.faint, r)
-    if (r.y + 2 < maxY) {
-      text(frame, r.x + 2, r.y + 2, truncate(snap.gpu.name, r.columns - 4), look.teal, r)
-    }
     const right = r.x + r.columns
-    const putGpuRow = (offset: number, label: string, val: string, inkVal: number) => {
-      const y = r.y + offset
-      if (y >= maxY) return
-      text(frame, r.x + 2, y, label, look.muted, r)
-      text(frame, rightX(right, val, 2), y, val, inkVal, r)
-    }
-    if (snap.gpu.available) {
-      const utilTxt = snap.gpu.usage_pct !== null ? `${snap.gpu.usage_pct.toFixed(1)}%` : "N/A"
-      putGpuRow(3, "Core Load", utilTxt, look.teal)
-      const vramTxt =
-        snap.gpu.vram_used_mb !== null && snap.gpu.vram_total_mb !== null
-          ? `${Math.round(snap.gpu.vram_used_mb)} / ${Math.round(snap.gpu.vram_total_mb)} MiB`
-          : "N/A"
-      putGpuRow(4, "VRAM", vramTxt, look.blue)
-      const tempTxt =
-        snap.gpu.temp_c !== null
-          ? `${formatTemp(snap.gpu.temp_c)}${snap.gpu.power_w !== null ? ` · ${snap.gpu.power_w.toFixed(1)}W` : ""}`
-          : "N/A"
-      putGpuRow(5, "Thermal", tempTxt, tempInk(snap.gpu.temp_c, look))
-      const fanTxt = snap.gpu.fan_pct !== null ? `${Math.round(snap.gpu.fan_pct)}%` : "N/A"
-      putGpuRow(6, "Fan", fanTxt, look.green)
-    } else if (gTitleEnd > 0 && r.y + 3 < maxY) {
-      text(frame, r.x + 2, r.y + 3, "No dedicated GPU telemetry reported.", look.faint, r)
+    const gTitleEnd = text(frame, r.x + 2, r.y + 1, "GPU Hardware", look.bold, r)
+
+    if (multiGpu) {
+      const badge = `${snap.gpus.length} GPUs · v cycle`
+      text(frame, rightX(right, badge, 2), r.y + 1, badge, look.faint, r)
+
+      const compactGpu = r.rows <= 9
+      const blockRows = compactGpu ? 2 : r.rows >= 12 ? 4 : 3
+      const activeIdx =
+        selectedGpuIndex >= 0 && selectedGpuIndex < snap.gpus.length ? selectedGpuIndex : 0
+
+      for (let gi = 0; gi < snap.gpus.length; gi++) {
+        const g = snap.gpus[gi]
+        if (!g) continue
+        const baseY = r.y + 2 + gi * blockRows
+        if (baseY >= maxY) break
+        const kindTag = g.kind === "integrated" ? "iGPU" : "dGPU"
+        const marker = gi === activeIdx ? "▸" : " "
+        const hdrLeft = `${marker}GPU ${g.index} · ${kindTag}`
+        const utilTxt = g.usage_pct !== null ? `${g.usage_pct.toFixed(1)}%` : "N/A"
+        const vramTxt =
+          g.vram_used_mb !== null && g.vram_total_mb !== null
+            ? `${Math.round(g.vram_used_mb)}/${Math.round(g.vram_total_mb)}M${g.shared_vram ? " shared" : ""}`
+            : "N/A"
+
+        if (compactGpu) {
+          const rightInfo = `${utilTxt}${g.temp_c !== null ? ` · ${formatTemp(g.temp_c)}` : ""}`
+          const rX = rightX(right, rightInfo, 2)
+          const hEnd = text(frame, r.x + 2, baseY, hdrLeft, gi === activeIdx ? look.teal : look.plain, r)
+          const nameAvail = Math.max(0, rX - hEnd - 2)
+          if (nameAvail >= 4) {
+            text(frame, hEnd + 1, baseY, truncate(shortenGpuName(g.name), nameAvail), look.faint, r)
+          }
+          text(frame, rX, baseY, rightInfo, look.teal, r)
+          if (baseY + 1 < maxY) {
+            text(frame, r.x + 3, baseY + 1, "VRAM", look.muted, r)
+            text(frame, rightX(right, vramTxt, 2), baseY + 1, vramTxt, look.blue, r)
+          }
+        } else {
+          const srcTag = `${g.vendor} · ${g.source}`
+          const sX = rightX(right, srcTag, 2)
+          const hEnd = text(frame, r.x + 2, baseY, hdrLeft, gi === activeIdx ? look.teal : look.bold, r)
+          const nameAvail = Math.max(0, sX - hEnd - 3)
+          if (nameAvail >= 4) {
+            text(frame, hEnd + 2, baseY, truncate(g.name, nameAvail), look.plain, r)
+          }
+          text(frame, sX, baseY, srcTag, look.faint, r)
+
+          if (baseY + 1 < maxY) {
+            text(frame, r.x + 3, baseY + 1, "Load", look.muted, r)
+            text(frame, rightX(right, utilTxt, 2), baseY + 1, utilTxt, look.teal, r)
+          }
+          if (baseY + 2 < maxY) {
+            text(frame, r.x + 3, baseY + 2, "VRAM", look.muted, r)
+            text(frame, rightX(right, vramTxt, 2), baseY + 2, vramTxt, look.blue, r)
+          }
+          if (blockRows >= 4 && baseY + 3 < maxY) {
+            text(frame, r.x + 3, baseY + 3, "Thermal", look.muted, r)
+            const parts: string[] = [formatTemp(g.temp_c)]
+            if (g.power_w !== null) parts.push(`${g.power_w.toFixed(1)}W`)
+            if (g.fan_pct !== null) parts.push(`Fan ${Math.round(g.fan_pct)}%`)
+            const thermTxt = parts.join(" · ")
+            text(frame, rightX(right, thermTxt, 2), baseY + 3, thermTxt, tempInk(g.temp_c, look), r)
+          }
+        }
+      }
+    } else {
+      const srcTag = snap.gpu.available ? `${snap.gpu.vendor} · ${snap.gpu.source}` : "unavailable"
+      text(frame, rightX(right, srcTag, 2), r.y + 1, srcTag, look.faint, r)
+      if (r.y + 2 < maxY) {
+        text(frame, r.x + 2, r.y + 2, truncate(snap.gpu.name, r.columns - 4), look.teal, r)
+      }
+      const putGpuRow = (offset: number, label: string, val: string, inkVal: number) => {
+        const y = r.y + offset
+        if (y >= maxY) return
+        text(frame, r.x + 2, y, label, look.muted, r)
+        text(frame, rightX(right, val, 2), y, val, inkVal, r)
+      }
+      if (snap.gpu.available) {
+        const utilTxt = snap.gpu.usage_pct !== null ? `${snap.gpu.usage_pct.toFixed(1)}%` : "N/A"
+        putGpuRow(3, "Core Load", utilTxt, look.teal)
+        const vramTxt =
+          snap.gpu.vram_used_mb !== null && snap.gpu.vram_total_mb !== null
+            ? `${Math.round(snap.gpu.vram_used_mb)} / ${Math.round(snap.gpu.vram_total_mb)} MiB`
+            : "N/A"
+        putGpuRow(4, "VRAM", vramTxt, look.blue)
+        const tempTxt =
+          snap.gpu.temp_c !== null
+            ? `${formatTemp(snap.gpu.temp_c)}${snap.gpu.power_w !== null ? ` · ${snap.gpu.power_w.toFixed(1)}W` : ""}`
+            : "N/A"
+        putGpuRow(5, "Thermal", tempTxt, tempInk(snap.gpu.temp_c, look))
+        const fanTxt = snap.gpu.fan_pct !== null ? `${Math.round(snap.gpu.fan_pct)}%` : "N/A"
+        putGpuRow(6, "Fan", fanTxt, look.green)
+      } else if (gTitleEnd > 0 && r.y + 3 < maxY) {
+        text(frame, r.x + 2, r.y + 3, "No dedicated GPU telemetry reported.", look.faint, r)
+      }
     }
   }
 
